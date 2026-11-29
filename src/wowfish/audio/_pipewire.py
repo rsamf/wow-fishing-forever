@@ -40,6 +40,15 @@ def _run_pw_dump() -> str:
         raise AudioUnavailable(f"cannot run pw-dump (is PipeWire running?): {e}") from e
 
 
+def _pw_record_supports_raw() -> bool:
+    """Whether this pw-record accepts --raw (libpipewire 1.4+; older builds reject it)."""
+    try:
+        proc = subprocess.run([PW_RECORD, "--help"], capture_output=True, text=True)
+    except OSError:
+        return False
+    return "--raw" in proc.stdout + proc.stderr
+
+
 def pipewire_available() -> tuple[bool, str]:
     """Whether one application's audio can be captured here, and what is missing if not."""
     for tool in (PW_RECORD, PW_DUMP[0]):
@@ -130,7 +139,6 @@ class PipewireAppSource:
         *,
         sample_rate: int = 22050,
         blocksize: int = 1024,
-        raw: bool = False,
         command: Sequence[str] | None = None,
     ) -> None:
         self.serial = serial
@@ -138,7 +146,6 @@ class PipewireAppSource:
         self.name = f"{app_name} (game audio only)"
         self.sample_rate = sample_rate
         self.blocksize = blocksize
-        self.raw = raw
         self.command = list(command) if command is not None else self._default_command()
         self._proc: subprocess.Popen[bytes] | None = None
 
@@ -154,7 +161,9 @@ class PipewireAppSource:
             "--format",
             "f32",
         ]
-        if self.raw:
+        # Newer pw-record only writes raw bytes to a pipe with --raw; older builds (e.g.
+        # libpipewire 1.0.5) write raw without it and reject the flag.
+        if _pw_record_supports_raw():
             cmd.append("--raw")
         cmd.append("-")
         return cmd  # fmt: skip
@@ -205,7 +214,6 @@ def open_app_stream(
     *,
     sample_rate: int = 22050,
     blocksize: int = 1024,
-    raw: bool = False,
     dump: Callable[[], str] | None = None,
 ) -> PipewireAppSource:
     """Capture the audio of the app that owns `window`."""
@@ -225,5 +233,5 @@ def open_app_stream(
             "Make it play a sound and try again"
         )
     return PipewireAppSource(
-        stream.serial, stream.name, sample_rate=sample_rate, blocksize=blocksize, raw=raw
+        stream.serial, stream.name, sample_rate=sample_rate, blocksize=blocksize
     )
