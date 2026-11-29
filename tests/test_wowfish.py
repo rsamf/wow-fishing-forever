@@ -507,6 +507,25 @@ def test_audio_follows_the_picked_window():
     assert [(s.serial, s.pid) for s in listed] == [(11, 500), (12, 321)]
 
 
+def test_pw_record_command_toggles_raw_flag(monkeypatch):
+    """A pipe gets raw bytes only from newer pw-record (libpipewire 1.4+, which has --raw); older
+    builds (e.g. 1.0.5) write raw without it and reject the flag. The command is built from what
+    `pw-record --help` shows on this machine."""
+
+    def fake_help(text: str) -> None:
+        monkeypatch.setattr(
+            _pipewire.subprocess,
+            "run",
+            lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=text, stderr=""),
+        )
+
+    fake_help("  -a, --raw                             RAW mode\n")
+    assert "--raw" in _pipewire.PipewireAppSource(9, "game").command
+
+    fake_help("  -h, --help                            Show this help\n")
+    assert "--raw" not in _pipewire.PipewireAppSource(9, "game").command
+
+
 class _Pond:
     """A game in which every cast lands a bobber that bites `bite_after_s` later and Interact
     clears it. The quit key "0" closes the window 20 s after a press, once `ignored_quits`

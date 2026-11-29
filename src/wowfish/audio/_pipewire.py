@@ -40,6 +40,15 @@ def _run_pw_dump() -> str:
         raise AudioUnavailable(f"cannot run pw-dump (is PipeWire running?): {e}") from e
 
 
+def _pw_record_supports_raw() -> bool:
+    """Whether this pw-record accepts --raw (libpipewire 1.4+; older builds reject it)."""
+    try:
+        proc = subprocess.run([PW_RECORD, "--help"], capture_output=True, text=True)
+    except OSError:
+        return False
+    return "--raw" in proc.stdout + proc.stderr
+
+
 def pipewire_available() -> tuple[bool, str]:
     """Whether one application's audio can be captured here, and what is missing if not."""
     for tool in (PW_RECORD, PW_DUMP[0]):
@@ -141,10 +150,23 @@ class PipewireAppSource:
         self._proc: subprocess.Popen[bytes] | None = None
 
     def _default_command(self) -> list[str]:
-        return [
-            PW_RECORD, "--target", str(self.serial), "--rate", str(self.sample_rate),
-            "--channels", "1", "--format", "f32", "--raw", "-",
-        ]  # fmt: skip
+        cmd = [
+            PW_RECORD,
+            "--target",
+            str(self.serial),
+            "--rate",
+            str(self.sample_rate),
+            "--channels",
+            "1",
+            "--format",
+            "f32",
+        ]
+        # Newer pw-record only writes raw bytes to a pipe with --raw; older builds (e.g.
+        # libpipewire 1.0.5) write raw without it and reject the flag.
+        if _pw_record_supports_raw():
+            cmd.append("--raw")
+        cmd.append("-")
+        return cmd  # fmt: skip
 
     def __enter__(self) -> PipewireAppSource:
         try:
