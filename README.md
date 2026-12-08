@@ -169,6 +169,8 @@ To close the game when the time limit runs out, make a macro with `/quit`, put i
 |---|---|
 | `wowfish gui` | The setup and fishing window |
 | `wowfish run [--minutes N]` | Ask which window is the game, then fish from the terminal until Ctrl-C or the session limit |
+| `wowfish run --sound-only` | Skip the gear icon and act on the splash alone, for this run only |
+| `wowfish run --column` | Find the bobber by its column of light (e.g. a "node sight" addon) instead of the gear icon, for this run only |
 | `wowfish doctor` | Check OS, display, OpenCV, game audio capture, input, config |
 | `wowfish config` | Create the config file if needed and print the resolved settings |
 | `wowfish config --path` | Print only the config file location |

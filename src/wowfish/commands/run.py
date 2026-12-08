@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import time
+from dataclasses import replace
 
 import typer
 from loguru import logger
@@ -15,6 +16,7 @@ from wowfish.commands._common import (
     pick_window_or_fail,
     preflight_or_fail,
 )
+from wowfish.config import Config
 from wowfish.engine import events as ev
 from wowfish.engine.engine import build_engine
 from wowfish.engine.thread import EngineThread
@@ -28,13 +30,39 @@ def _line(event: ev.Event) -> str:
     return f"{time.strftime('%H:%M:%S')}  {text}"
 
 
+def with_modes(cfg: Config, *, sound_only: bool, column: bool) -> Config:
+    """`cfg` with a bobber mode switched on for this run only; the config file is untouched.
+
+    A flag only ever turns a mode on, so a mode set in the file stays on without it.
+    """
+    run = cfg.run
+    if sound_only:
+        run = replace(run, sound_only=True)
+    if column:
+        run = replace(run, bobber_column=True)
+    return cfg if run is cfg.run else replace(cfg, run=run)
+
+
 def run(
     minutes: float | None = typer.Option(
         None, "--minutes", min=0.0, help="Stop after this long (default: game.session_minutes)."
     ),
+    sound_only: bool = typer.Option(
+        False,
+        "--sound-only",
+        help="Skip the gear icon: act on the splash alone (run.sound_only for this run).",
+    ),
+    column: bool = typer.Option(
+        False,
+        "--column",
+        help="Find the bobber by its column of light, not the gear icon (run.bobber_column).",
+    ),
 ) -> None:
-    """Cast, find the bobber, hear the splash, press Interact, loot, repeat. Ctrl-C stops."""
-    cfg = load_config_or_fail()
+    """Cast, find the bobber, hear the splash, press Interact, loot, repeat. Ctrl-C stops.
+
+    A flag turns a bobber mode on for this run only; the config file decides otherwise.
+    """
+    cfg = with_modes(load_config_or_fail(), sound_only=sound_only, column=column)
     preflight_or_fail()
     window = pick_window_or_fail()
     try:

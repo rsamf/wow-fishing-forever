@@ -712,6 +712,27 @@ def test_fishing_loop_varies_its_rhythm_only_when_asked():
             assert before == "space" and t - jumped_at >= 1.0
 
 
+def test_run_flags_switch_a_bobber_mode_on_for_one_run_only():
+    """`wowfish run --sound-only` / `--column` turn the mode on without touching the config
+    file; with no flag the config decides, and a flag never turns a mode off."""
+    from wowfish.commands.run import with_modes
+
+    plain = Config(game=GameConfig(), vision=VisionConfig(), audio=AudioConfig())
+    assert with_modes(plain, sound_only=False, column=False) is plain
+    assert with_modes(plain, sound_only=True, column=False).run == RunConfig(sound_only=True)
+    assert with_modes(plain, sound_only=False, column=True).run == RunConfig(bobber_column=True)
+    both = with_modes(plain, sound_only=True, column=True).run
+    assert both == RunConfig(sound_only=True, bobber_column=True)
+
+    from_file = replace(plain, run=RunConfig(sound_only=True, background=True))
+    kept = with_modes(from_file, sound_only=False, column=True).run
+    assert kept == RunConfig(sound_only=True, bobber_column=True, background=True)
+
+    result = CliRunner().invoke(app, ["run", "--help"])
+    assert result.exit_code == 0, result.output
+    assert "--sound-only" in result.output and "--column" in result.output
+
+
 def test_sound_only_fishes_without_ever_looking_for_the_icon():
     """run.sound_only: the bot never measures or matches the gear icon. It starts listening
     once the bobber has had time to land, presses Interact on each splash, counts that as a
