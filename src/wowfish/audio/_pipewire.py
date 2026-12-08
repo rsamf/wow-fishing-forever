@@ -31,6 +31,7 @@ class AppStream:
     serial: int  # object.serial: what `pw-record --target` accepts
     name: str  # application.name, or node.name
     pid: int | None
+    running: bool = False  # the node is playing now; an app may also hold idle streams
 
 
 def _run_pw_dump() -> str:
@@ -91,6 +92,7 @@ def list_app_streams(*, dump: Callable[[], str] | None = None) -> list[AppStream
                 int(props["object.serial"]),
                 str(props.get("application.name") or props.get("node.name") or "?"),
                 int(pid) if pid is not None else None,
+                ((obj.get("info") or {}).get("state")) == "running",
             )
         )
     return out
@@ -119,14 +121,17 @@ def pick_stream(
     streams: Sequence[AppStream], pid: int, parent_of: Callable[[int], int | None] = _parent_pid
 ) -> AppStream | None:
     """The stream of process `pid`, else of a process it started (as Windows captures a process
-    tree). Never by name: the user picked the window, and only its app is heard."""
-    for s in streams:
-        if s.pid == pid:
-            return s
-    for s in streams:
-        if s.pid is not None and _descends_from(s.pid, pid, parent_of):
-            return s
-    return None
+    tree). Never by name: the user picked the window, and only its app is heard. When the app
+    has several streams (GeForce NOW keeps an idle one beside the game's), the one playing now
+    wins; otherwise the first."""
+
+    def best(matches: list[AppStream]) -> AppStream | None:
+        return next((s for s in matches if s.running), matches[0] if matches else None)
+
+    own = [s for s in streams if s.pid == pid]
+    if own:
+        return best(own)
+    return best([s for s in streams if s.pid is not None and _descends_from(s.pid, pid, parent_of)])
 
 
 class PipewireAppSource:

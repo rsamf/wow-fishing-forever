@@ -51,6 +51,19 @@ lure_cast_s = 6.0
 # front, presses Interact, loots, casts again and gives focus back. Needs "Sound in Background"
 # on in the game. false = the bot pauses whenever the game is not the focused window.
 background = false
+# true = do not look for the gear icon at all: after each cast the bot waits for the bobber to
+# land, listens for the splash, and presses interact_key when it hears one. Use it when the gear
+# icon does not show (e.g. an addon handles interaction). Recasts after cast_timeout_s with no
+# splash, and counts every Interact as a catch, since it cannot see the bobber go away.
+sound_only = false
+# true = instead of the gear icon, watch for a tall golden column of light over the bobber
+# (e.g. a "node sight" addon). The bot compares the screen with a shot taken just before the
+# cast, so gold in the UI is ignored; keep the camera still while fishing. Recasts when no
+# column shows within icon_timeout_s, and presses interact_key when the column vanishes while
+# waiting (it drops out as a fish bites, even when the splash is too quiet). Checks that it
+# goes away after Interact (column gone = the line came in; the bot still cannot tell
+# a fish from an empty hook). Works with or without sound_only.
+bobber_column = false
 
 [behavior]
 # Variations so the bot does not keep the exact same rhythm. All of them are off by default.

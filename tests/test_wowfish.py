@@ -492,6 +492,10 @@ def test_audio_follows_the_picked_window():
     assert _pipewire.pick_stream(streams, 600, parents).serial == 2
     assert _pipewire.pick_stream(streams, 700, parents).serial == 3  # sound from a child
     assert _pipewire.pick_stream(streams, 400, parents) is None  # not by name
+    # one app, two streams (GeForce NOW: an idle one first, the game's playing one second)
+    two = [S(4, "SDL Application", 37), S(5, "SDL Application", 37, running=True)]
+    assert _pipewire.pick_stream(two, 37, parents).serial == 5
+    assert _pipewire.pick_stream(two[:1], 37, parents).serial == 4  # none playing: the first
 
     def node(serial, **props):
         props = {"media.class": "Stream/Output/Audio", "object.serial": serial, **props}
@@ -500,11 +504,16 @@ def test_audio_follows_the_picked_window():
     dump = json.dumps([
         node(11, **{"application.name": "Wine", "application.process.id": 500, "client.id": 7}),
         node(12, **{"application.name": "pw-play", "client.id": 8}),  # a native client: no pid
+        {**node(13, **{"application.name": "SDL Application", "application.process.id": 37}),
+         "info": {"state": "running", "props": {"media.class": "Stream/Output/Audio",
+                  "object.serial": 13, "application.process.id": 37}}},
         {"id": 8, "type": "PipeWire:Interface:Client",
          "info": {"props": {"pipewire.sec.pid": 321}}},
     ])  # fmt: skip
     listed = _pipewire.list_app_streams(dump=lambda: dump)
-    assert [(s.serial, s.pid) for s in listed] == [(11, 500), (12, 321)]
+    assert [(s.serial, s.pid, s.running) for s in listed] == [
+        (11, 500, False), (12, 321, False), (13, 37, True)
+    ]  # fmt: skip
 
 
 def test_pw_record_command_toggles_raw_flag(monkeypatch):
@@ -701,6 +710,162 @@ def test_fishing_loop_varies_its_rhythm_only_when_asked():
     for (jumped_at, before, _), (t, key, _) in zip(pond.pressed, pond.pressed[1:], strict=False):
         if key == "1":
             assert before == "space" and t - jumped_at >= 1.0
+
+
+def test_sound_only_fishes_without_ever_looking_for_the_icon():
+    """run.sound_only: the bot never measures or matches the gear icon. It starts listening
+    once the bobber has had time to land, presses Interact on each splash, counts that as a
+    catch, and casts again; with no splash it recasts after cast_timeout_s."""
+
+    class Blind:
+        def match(self, *a, **k):
+            raise AssertionError("sound_only must not match the icon")
+
+    def never(*a, **k):
+        raise AssertionError("sound_only must not measure the icon")
+
+    run = RunConfig(sound_only=True)
+    pond, lines = _fish(BehaviorConfig(), 1, run=run, matcher=Blind(), calibrate=never)
+    keys = [k for _, k, _ in pond.pressed]
+    assert keys.count("1") > 5 and keys.count("f") >= keys.count("1") - 1
+    for t, key, _ in pond.pressed:
+        if key == "f":
+            last_cast = max(c for c, k, _ in pond.pressed if k == "1" and c <= t)
+            assert t - last_cast >= 1.5  # listened only once the bobber had landed
+    assert not any("gear icon over the bobber" in line for line in lines)
+    assert any("assuming Auto Loot got it" in line for line in lines)
+
+    pond = _Pond(bite_after_s=10_000)  # nothing ever bites
+    pond, lines = _fish(BehaviorConfig(), 2, pond=pond, run=run, matcher=Blind(), calibrate=never)
+    casts = [t for t, k, _ in pond.pressed if k == "1"]
+    assert len(casts) >= 3 and "f" not in {k for _, k, _ in pond.pressed}
+    assert all(b - a >= run.cast_timeout_s for a, b in itertools.pairwise(casts))
+
+
+def _night_water(w: int = 225, h: int = 300, *, beam: bool) -> np.ndarray:
+    """A synthetic game shot (BGR): dark rippled water with gold UI in the corner (an arrow and
+    a line of text), and, when asked, a "node sight" beam with its ring at the bobber."""
+    import cv2
+
+    rng = np.random.default_rng(7)
+    frame = np.empty((h, w, 3), np.uint8)
+    frame[..., 0] = 70  # a dark blue-purple lake, with ripples
+    frame[..., 1] = 30
+    frame[..., 2] = 40
+    frame = np.clip(frame.astype(np.int16) + rng.integers(-8, 9, (h, w, 1)), 0, 255)
+    frame = frame.astype(np.uint8)
+    gold = (60, 200, 250)  # BGR; hue ~22 in OpenCV's 0..179
+    cv2.fillPoly(frame, [np.array([[195, 12], [215, 22], [200, 32]])], gold)  # quest arrow
+    cv2.rectangle(frame, (150, 48), (218, 56), gold, -1)  # a line of gold UI text
+    if beam:
+        cv2.rectangle(frame, (104, 40), (120, 220), (90, 170, 215), -1)  # the glow
+        cv2.rectangle(frame, (109, 40), (115, 220), gold, -1)  # the bright core
+        cv2.ellipse(frame, (112, 221), (16, 3), 0, 0, 360, gold, -1)  # the ring on the water
+    return frame
+
+
+def test_column_of_light_is_found_only_where_it_is_new():
+    """A "node sight" beam over a bobber is found against the frame from before the cast, with
+    its bottom on the bobber. The same scene without it, the reverse (the beam just went away),
+    and no frame to compare with find nothing, though the scene has gold UI in it."""
+    from wowfish.vision.column import find_column, why_no_column
+
+    beam, water = _night_water(beam=True), _night_water(beam=False)
+    col = find_column(beam, water)
+    assert col is not None
+    assert abs(col.x - 112) <= 5 and abs(col.bottom - 223) <= 5 and col.height >= 100
+    assert find_column(water, water) is None
+    assert find_column(water, beam) is None
+    assert find_column(beam, None) is None
+    # and when there is none, the log can say what was there instead
+    assert "nothing on screen turned golden" in why_no_column(water, water)
+    brighter = np.clip(water.astype(np.int16) + 60, 0, 255).astype(np.uint8)  # new light
+    assert "camera move" in why_no_column(brighter, water)
+    assert "before the cast" in why_no_column(water, None)
+
+
+def test_bobber_column_mode_follows_the_beam_instead_of_the_gear():
+    from wowfish.vision.column import Column
+
+    """run.bobber_column: no gear icon is measured or matched. The bot listens once the beam
+    shows, presses Interact on a splash, and counts the beam going away as the line coming in.
+    No beam after a cast: it recasts after icon_timeout_s, not cast_timeout_s. The beam going
+    away before a splash ends the cast. Interact that leaves the beam up is a miss."""
+
+    class Blind:
+        def match(self, *a, **k):
+            raise AssertionError("bobber_column must not match the icon")
+
+    def never(*a, **k):
+        raise AssertionError("bobber_column must not measure the icon")
+
+    refs: list[object] = []
+
+    def beam(frame, before):  # the pond's frames: all ones while the bobber is out
+        refs.append(before)
+        return Column(x=5, bottom=5, top=1, width=2, height=4) if frame.any() else None
+
+    run = RunConfig(bobber_column=True)
+    engine = {"matcher": Blind(), "calibrate": never, "find_column": beam}
+    pond, lines = _fish(BehaviorConfig(), 1, pond=_Pond(bite_after_s=3), run=run, **engine)
+    keys = [k for _, k, _ in pond.pressed]
+    assert keys.count("1") > 3 and keys.count("f") >= keys.count("1") - 1
+    assert all(r is not None and not r.any() for r in refs)  # compared with the pre-cast frame
+    assert any(line.startswith("Column of light over the bobber") for line in lines)
+    assert any("the line came in" in line for line in lines)
+    assert not any("gear icon" in line for line in lines if "settings:" not in line)
+
+    class Unseen(_Pond):  # the bobber lands out of view
+        def grab(self, box=None):
+            return np.zeros((10, 10, 3), np.uint8)
+
+    pond, lines = _fish(BehaviorConfig(), 1, pond=Unseen(bite_after_s=3), run=run, **engine)
+    casts = [t for t, k, _ in pond.pressed if k == "1"]
+    assert "f" not in {k for _, k, _ in pond.pressed}  # splashes without a beam are ignored
+    assert all(b - a < run.cast_timeout_s for a, b in itertools.pairwise(casts))
+    assert any(line.startswith("No column of light") for line in lines)
+
+    class Stuck(_Pond):  # Interact never reaches the game: the bobber stays
+        def press_key(self, key, hold_s):
+            super().press_key(key, hold_s)
+            if key == "f":
+                self.bobber = True
+
+    _, lines = _fish(BehaviorConfig(), 1, pond=Stuck(bite_after_s=3), run=run, **engine)
+    assert any("Interact did not reach the game" in line for line in lines)
+
+    pond = _Pond(bite_after_s=3)  # the bite's spray hides the beam for a look as the splash comes
+
+    def sprays(frame, before):
+        hidden = 2.9 <= pond.t - pond.cast_at < 3.2
+        return None if hidden else Column(x=5, bottom=5, top=1, width=2, height=4)
+
+    pond, _ = _fish(BehaviorConfig(), 1, pond=pond, run=run, **{**engine, "find_column": sprays})
+    for t, key, _ in pond.pressed:
+        if key == "f":  # pressed on the splash itself, not after the beam was given up on
+            last_cast = max(c for c, k, _ in pond.pressed if k == "1" and c <= t)
+            assert 3 <= t - last_cast < 3.2
+
+    pond = _Pond(bite_after_s=10_000)  # no splash is ever heard, but the beam drops out at 5 s
+
+    def drops(frame, before):
+        return (
+            Column(x=5, bottom=5, top=1, width=2, height=4) if pond.t - pond.cast_at < 5 else None
+        )
+
+    engine = {**engine, "find_column": drops}
+    pond, lines = _fish(BehaviorConfig(), 1, pond=pond, run=run, **engine)
+    for t, key, _ in pond.pressed:
+        if key == "f":
+            last_cast = max(c for c, k, _ in pond.pressed if k == "1" and c <= t)
+            assert 5 <= t - last_cast < 7  # pressed soon after the beam went, not at the timeout
+    assert any("went away (a bite?), pressed f" in line for line in lines)
+    # the log says why: every step of the decision, tagged with its cast and time since it
+    assert any("settings: watching for column of light" in line for line in lines)
+    assert any("found the column on look" in line for line in lines)
+    assert any("column not seen (1 of 3 in a row)" in line for line in lines)
+    assert any("loudest splash so far was nothing" in line for line in lines)
+    assert any(line.startswith("  · cast 1, +") for line in lines)
 
 
 def test_engine_follows_the_window_it_was_given():
