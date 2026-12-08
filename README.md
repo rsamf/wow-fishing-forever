@@ -163,6 +163,25 @@ To vary the bot's rhythm, fill in the `[behavior]` section of the config file (`
 
 To close the game when the time limit runs out, make a macro with `/quit`, put it on an action bar key, and enter that key as the Quit key on the Setup tab (`quit_key` in the config file). Once the session is over, the bot lets the cast in hand finish, presses the key, and waits up to 30 s for the game window to close (away from an inn, logging out takes 20 s). If the window stays, it presses again, three times at most.
 
+### Fishing without the gear icon
+
+By default the bot waits for the gold gear icon over the bobber before it starts listening. Two other modes exist for setups where that icon never shows, or where something better marks the bobber. Both are off unless you turn them on, so the bot behaves exactly as described above until you do. Switch one on for a single run with a flag, or for good in the config file under `[run]`:
+
+    wowfish run --sound-only            # sound_only = true
+    wowfish run --column                # bobber_column = true
+    wowfish run --column --sound-only   # both; a flag never turns a mode off
+
+**Sound only** (`--sound-only`) skips the gear icon entirely. After each cast the bot gives the bobber a moment to land, then listens for the splash and presses Interact when it hears one. Use it when an addon handles interaction for you or the icon is hidden. Since the bot never sees the bobber, it cannot tell a catch from an empty hook, so every Interact counts as a catch in the stats, and it recasts after `cast_timeout_s` with no splash.
+
+**Column of light** (`--column`) watches for a tall golden beam over the bobber instead of the gear icon, the kind a "node sight" style addon draws. Just before each cast the bot takes a screenshot, then looks for what turned golden afterwards, so gold in your UI is ignored. For this to work:
+
+- Keep the camera still while fishing. Moving it changes the reference shot and the bot stops seeing the beam.
+- Keep the water and the beam in view, same as with the gear icon.
+
+Once the beam is up, the bot listens for the splash. It also presses Interact if the beam vanishes while it waits, because the beam drops out as a fish bites, which catches bites whose splash is too quiet to hear. After Interact it checks that the beam is gone; if no beam appears within `icon_timeout_s` of the cast, it recasts. It works with or without `--sound-only`.
+
+Every decision in these modes is written to the log with the cast number and time, so if a run goes wrong, `wowfish --verbose run --column` and the log file from `wowfish doctor` show what the bot saw and heard.
+
 ## Commands
 
 | command | what it does |
@@ -184,7 +203,7 @@ This bot looks at pixels and listens to sound, and it presses the keys to cast a
 
 1. **Cast**: It casts using your specified cast key. Each key press is simulated with a `key_hold_ms` timer.
 2. **Detect bobber**: WoW draws a gold gear sprite over the bobber when it is in interact
-range. If you do not see the gold gear sprite above the bobber, that means the bobber is out of range for the interact key to work, so the bot will recast. The bot will scan for the sprite using template matching from OpenCV, and it matches it against the game window with a masked, mean-subtracted template match. If it doesn't find it, it will recast until it does. 
+range. If you do not see the gold gear sprite above the bobber, that means the bobber is out of range for the interact key to work, so the bot will recast. The bot will scan for the sprite using template matching from OpenCV, and it matches it against the game window with a masked, mean-subtracted template match. If it doesn't find it, it will recast until it does. The [sound-only and column-of-light modes](#fishing-without-the-gear-icon) replace this step with listening alone, or with a golden beam drawn by an addon.
 3. **Detect bite**: WoW plays one of its splash clips when a fish bites. The bot listens only to the process that owns the window you picked (and the processes it started), so music or a video elsewhere does not get in the way. The bot fingerprints the first 0.8 seconds of each as a log-mel spectrogram with the gain removed. If there's a match, the bot will simulate the interact key, and auto-loot should pick up your fish. After all that, the bot recasts.
 
 ## License
