@@ -26,6 +26,8 @@ from wowfish.config import Config
 from wowfish.engine import events as ev
 from wowfish.engine.behavior import Behavior
 from wowfish.engine.state import State
+from wowfish.vision.column import find_column as _real_find_column
+from wowfish.vision.column import why_no_column
 from wowfish.vision.matcher import ICON_THRESHOLD, IconMatch, shrunk
 from wowfish.vision.region import FULL, Region
 from wowfish.vision.search import IconSearch
@@ -60,6 +62,7 @@ class FishingEngine:
         matcher: Any = None,
         matcher_factory: Callable[[int], Any] | None = None,
         calibrate: Callable[..., Any] | None = None,
+        find_column: Callable[..., Any] | None = None,
         refresh_window: Callable[[WindowRef], WindowRef | None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
@@ -78,6 +81,7 @@ class FishingEngine:
         self.detector = detector
         self._matcher_factory = matcher_factory or (lambda size: matcher)
         self._calibrate = calibrate or _real_calibrate
+        self._find_column = find_column or _real_find_column
         self._refresh_window = refresh_window
         # Measured on the first cast of every run: resolution and UI scale change the icon's size.
         self.threshold = ICON_THRESHOLD
@@ -109,6 +113,10 @@ class FishingEngine:
         self._stop = False
         self._asked_focus = False
         self._before_cast: np.ndarray | None = None  # the game just before the cast key
+        self._column_ref: np.ndarray | None = None  # ...kept for run.bobber_column's compare
+        self._column_looks = 0  # screenshots searched for the beam since the cast
+        self._column_frame: np.ndarray | None = None  # the last of them, to explain a miss
+        self._recent_heard: tuple[str, float] = ("", -1.0)  # best clip since the last line
         self._resume_state = State.IDLE
         self._borrowed = False  # the bot took focus from another window and owes it back
         self._focus_token: object | None = None  # ...and this is what had it
@@ -155,6 +163,7 @@ class FishingEngine:
             self.started = now
             self._last_audio = now
             self.behavior.start(now)
+            self._describe_settings()
         if self._stop:
             self._finish("user")
             return
@@ -288,8 +297,11 @@ class FishingEngine:
             clear()
         # What is on screen now is not the bobber: a measurement that matches here too is a
         # gold button in the UI, not the gear.
-        measuring = self._sweeping or self.search is None
+        measuring = not self._no_gear and (self._sweeping or self.search is None)
         self._before_cast = self.capturer.grab() if measuring else None
+        # run.bobber_column: the beam is whatever turned golden after this frame
+        self._column_ref = self.capturer.grab() if self.cfg.run.bobber_column else None
+        self._column_looks, self._column_frame = 0, None
         self._press(key, "cast")
         self._return_focus()  # the trip is over: the next key press is at the next splash
         self.stats = ev.Stats(
@@ -300,14 +312,32 @@ class FishingEngine:
         self._candidate, self._scan_s, self._scan_in_time = None, 0.0, False
         if self.search is not None:
             self.search.reset()
-        limit = self.cfg.run.icon_timeout_s
-        self._change(
-            State.CASTING,
-            f"Pressed {key} to cast",
-            f"Looking for the gear icon over the bobber for up to {limit:g} s",
-        )
+        if self.cfg.run.bobber_column:
+            nxt = (
+                "Looking for the column of light over the bobber for up to "
+                f"{self.cfg.run.icon_timeout_s:g} s"
+            )
+        elif self.cfg.run.sound_only:
+            nxt = f"Listening for a splash once the bobber lands ({MEASURE_AFTER_S:g} s)"
+        else:
+            nxt = (
+                "Looking for the gear icon over the bobber for up to "
+                f"{self.cfg.run.icon_timeout_s:g} s"
+            )
+        self._change(State.CASTING, f"Pressed {key} to cast (cast {self.stats.casts})", nxt)
+
+    @property
+    def _no_gear(self) -> bool:
+        """The gear icon is neither measured nor matched in this run."""
+        return self.cfg.run.sound_only or self.cfg.run.bobber_column
 
     def _acquire(self, now: float) -> None:
+        if self.cfg.run.bobber_column:
+            self._look_for_column(now)
+            return
+        if self.cfg.run.sound_only:
+            self._listen_without_icon(now)
+            return
         frame = self.capturer.grab()
         self._maybe_preview(now, frame)
         zone = self.zone  # read once: the GUI may swap it mid-pass
@@ -359,6 +389,75 @@ class FishingEngine:
         if m is not None and m.score > 0:
             self._candidate = m
 
+    def _look_for_column(self, now: float) -> None:
+        """run.bobber_column: once the bobber has had time to land, look for its beam; listen
+        once it shows. No beam within icon_timeout_s: the cast went somewhere unseen, recast."""
+        if now - self._t_cast < MEASURE_AFTER_S:
+            return
+        frame = self.capturer.grab()
+        self._column_looks += 1
+        self._column_frame = frame
+        col = self._find_column(frame, self._column_ref)
+        if col is not None:
+            self._note(
+                f"found the column on look {self._column_looks}: {col.height} px tall x "
+                f"{col.width} wide, bottom (the bobber) at ({col.x}, {col.bottom})"
+            )
+            self._column_frame = None
+            self._icon_xy = None  # no gear to track; _track() follows the beam instead
+            self._misses = 0
+            self._last_box_grab = self._clock()  # this frame just confirmed it
+            self.detector.reset()
+            self._best_heard = ("", -1.0)
+            self._last_listen = self._last_scores_sent = self._clock()
+            self._change(
+                State.WAIT_BITE,
+                f"Column of light over the bobber at ({col.x}, {col.bottom})",
+                f"Waiting for a splash; will press {self.cfg.game.interact_key} when I hear one",
+            )
+            return
+        if now - self._t_cast > self.cfg.run.icon_timeout_s:
+            self._note(
+                f"no column in {self._column_looks} looks over "
+                f"{self.cfg.run.icon_timeout_s:g} s: {self._why_no_column()}"
+            )
+            self._column_frame = None
+            self._miss("No column of light over the bobber")
+
+    def _track_column(self, now: float) -> bool | None:
+        """Like _track, for the beam: True = still up, False = gone (misses counted)."""
+        if now - self._last_box_grab < self.box_interval_s:
+            return None
+        self._last_box_grab = now
+        frame = self.capturer.grab()
+        if self._find_column(frame, self._column_ref) is not None:
+            if self._misses and self.state is State.WAIT_BITE:
+                self._note(
+                    f"column back after {self._misses} missed look(s): a flicker, carrying on"
+                )
+            self._misses = 0
+            return True
+        self._misses += 1
+        if self.state is State.WAIT_BITE:
+            why = f": {why_no_column(frame, self._column_ref)}" if self._misses == 1 else ""
+            self._note(f"column not seen ({self._misses} of {self.lost_after} in a row){why}")
+        return False
+
+    def _listen_without_icon(self, now: float) -> None:
+        """run.sound_only: no gear icon to find. Once the bobber has had time to land (its own
+        splash is over by then), start listening for a bite. The cast timeout still applies."""
+        if now - self._t_cast < MEASURE_AFTER_S:
+            return
+        self._icon_xy = None  # nothing to track: _track() answers None while waiting and looting
+        self.detector.reset()
+        self._best_heard = ("", -1.0)
+        self._last_listen = self._last_scores_sent = self._clock()
+        self._change(
+            State.WAIT_BITE,
+            "Sound-only mode: not looking for the gear icon",
+            f"Waiting for a splash; will press {self.cfg.game.interact_key} when I hear one",
+        )
+
     def _was_there_before_cast(self, cal: Any) -> bool:
         """Whether the measured icon already showed, same size and place, before the cast."""
         before = self._before_cast
@@ -398,6 +497,8 @@ class FishingEngine:
     def _wait_bite(self, now: float, bites: list[Any]) -> None:
         if bites:
             bite = bites[0]
+            column = ", column up" if self.cfg.run.bobber_column else ""
+            self._note(f"splash {bite.score:.2f} ({bite.clip}) cleared the threshold{column}")
             self.stats = ev.Stats(
                 self._t(), self.stats.casts, self.stats.catches, self.stats.misses,
                 self.stats.bites_heard + 1, self._elapsed(),
@@ -407,33 +508,84 @@ class FishingEngine:
                 self._miss("Let this bite go on purpose")
                 return
             self._wait(self.behavior.reaction_s())
-            if self._stop:
-                return
-            if not self._ready_to_press():
-                self._pause(State.WAIT_BITE)
-                return
-            key = self.cfg.game.interact_key
-            self._press(key, "bite")
-            self._t_interact = self._clock()
-            self._last_box_grab = -math.inf
-            self._change(
-                State.INTERACT,
-                f"Heard the splash ({bite.score:.2f}), pressed {key}",
-                "Waiting for the bobber to go away so Auto Loot can finish",
-            )
+            self._interact(f"Heard the splash ({bite.score:.2f})")
             return
         seen = self._track(now)
         if seen is False and self._misses >= self.lost_after:
+            if self.cfg.run.bobber_column:
+                # Seen live: the beam drops out as a fish bites, often while the splash scores
+                # just under the threshold. Interact right away: on a bite that lands the fish;
+                # with the bobber gone it does nothing (or, with one key for both, casts).
+                clip, score = self._best_heard
+                heard = f"{score:.2f} ({clip})" if clip else "nothing"
+                self._note(
+                    f"column gone for {self._misses} looks in a row; loudest splash so far was "
+                    f"{heard}, under the {self._bite_threshold():.2f} threshold"
+                )
+                self._interact("The column of light went away (a bite?)")
+                return
             self._emit(ev.IconLost(self._t()))
             self._miss("Lost sight of the gear icon")
             return
         if now - self._t_cast > self.cfg.run.cast_timeout_s:
             clip, score = self._best_heard
             detail = f"best match {score:.2f} ({clip})" if clip else "nothing matched"
+            if self.cfg.run.bobber_column:
+                self._note("the column stayed up the whole time; no splash reached the threshold")
             self._emit(ev.Timeout(self._t(), "bite", self.cfg.run.cast_timeout_s, detail))
             self._miss("No splash heard")
 
+    def _interact(self, why: str) -> None:
+        """Press interact_key on the bobber, then watch it go away."""
+        if self._stop:
+            return
+        if not self._ready_to_press():
+            self._pause(State.WAIT_BITE)
+            return
+        key = self.cfg.game.interact_key
+        self._press(key, "bite")
+        self._t_interact = self._clock()
+        self._last_box_grab = -math.inf
+        self._misses = 0
+        self._change(
+            State.INTERACT,
+            f"{why}, pressed {key}",
+            "Waiting for the bobber to go away so Auto Loot can finish",
+        )
+
     def _after_interact(self, now: float) -> None:
+        if self.cfg.run.bobber_column:
+            # Gone twice in a row (not one flicker): the line came in. That happens with or
+            # without a fish on it, so this is "Interact worked", counted as a catch.
+            if self._track(now) is False and self._misses >= 2:
+                self._note(
+                    f"column gone {now - self._t_interact:.1f} s after pressing "
+                    f"{self.cfg.game.interact_key}"
+                )
+                self.stats = ev.Stats(
+                    self._t(), self.stats.casts, self.stats.catches + 1, self.stats.misses,
+                    self.stats.bites_heard, self._elapsed(),
+                )  # fmt: skip
+                self._emit(ev.Caught(self._t()))
+                self._pause_then_idle("The column of light went away: the line came in")
+            elif now - self._t_interact > self.cfg.run.loot_timeout_s:
+                self._note(
+                    f"column still up {self.cfg.run.loot_timeout_s:g} s after pressing "
+                    f"{self.cfg.game.interact_key}; is the key bound to Interact in the game?"
+                )
+                self._emit(ev.Timeout(self._t(), "loot", self.cfg.run.loot_timeout_s))
+                self._miss("The column of light is still there; Interact did not reach the game")
+            return
+        if self.cfg.run.sound_only:
+            # Nothing to watch: give Auto Loot loot_timeout_s, then count it as a catch.
+            if now - self._t_interact >= self.cfg.run.loot_timeout_s:
+                self.stats = ev.Stats(
+                    self._t(), self.stats.casts, self.stats.catches + 1, self.stats.misses,
+                    self.stats.bites_heard, self._elapsed(),
+                )  # fmt: skip
+                self._emit(ev.Caught(self._t()))
+                self._pause_then_idle("Pressed Interact on the splash; assuming Auto Loot got it")
+            return
         seen = self._track(now)
         if seen is False:
             self.stats = ev.Stats(
@@ -474,6 +626,8 @@ class FishingEngine:
 
         True = seen, False = not seen (misses counted), None = not time to look yet.
         """
+        if self.cfg.run.bobber_column:
+            return self._track_column(now)
         if now - self._last_box_grab < self.box_interval_s or self._icon_xy is None:
             return None
         self._last_box_grab = now
@@ -643,7 +797,11 @@ class FishingEngine:
         if take is None or not (flush or now - self._last_scores_sent >= SCORES_EVERY_S):
             return
         self._last_scores_sent = now
-        self._emit(ev.Scores(self._t(), take(), self._bite_threshold()))
+        peaks = take()
+        for clip, score in peaks.items():
+            if score > self._recent_heard[1]:
+                self._recent_heard = (clip, float(score))
+        self._emit(ev.Scores(self._t(), peaks, self._bite_threshold()))
 
     def _maybe_stats(self, now: float) -> None:
         if self.state is not State.WAIT_BITE:
@@ -651,7 +809,15 @@ class FishingEngine:
         if now - self._last_listen >= LISTEN_EVERY_S:
             self._last_listen = now
             clip, score = self._best_heard
-            self._emit(ev.Listening(self._t(), clip, score, self._bite_threshold()))
+            recent_clip, recent_score = self._recent_heard
+            self._recent_heard = ("", -1.0)
+            level = getattr(self.detector, "level_dbfs", None)
+            self._emit(
+                ev.Listening(
+                    self._t(), clip, score, self._bite_threshold(),
+                    recent_clip, recent_score, float(level) if level is not None else None,
+                )
+            )  # fmt: skip
         if now - self._last_stats >= STATS_EVERY_S:
             self._emit_stats()
 
@@ -673,6 +839,36 @@ class FishingEngine:
 
     def _emit(self, event: ev.Event) -> None:
         self.events.put(event)
+
+    def _note(self, text: str) -> None:
+        """A diagnostic line, tagged with the cast it belongs to and the time since it."""
+        since = self._clock() - self._t_cast
+        self._emit(ev.Detail(self._t(), f"cast {self.stats.casts}, +{since:.1f} s: {text}"))
+
+    def _why_no_column(self) -> str:
+        if self._column_frame is None:
+            return "no screenshot was taken"
+        return why_no_column(self._column_frame, self._column_ref)
+
+    def _describe_settings(self) -> None:
+        r, g = self.cfg.run, self.cfg.game
+        if r.bobber_column:
+            mode = "column of light (no gear icon)"
+        elif r.sound_only:
+            mode = "sound only (no gear icon)"
+        else:
+            mode = "gear icon"
+        audio = getattr(self.audio, "name", type(self.audio).__name__)
+        self._emit(
+            ev.Detail(
+                self._t(),
+                f"settings: watching for {mode}; cast key {g.cast_key}, interact key "
+                f"{g.interact_key}; bite threshold {self._bite_threshold():.2f}; give up "
+                f"finding the bobber after {r.icon_timeout_s:g} s, waiting for a bite after "
+                f"{r.cast_timeout_s:g} s, the bobber leaving after {r.loot_timeout_s:g} s; "
+                f"window {self.window.width}x{self.window.height}; audio from {audio}",
+            )
+        )
 
     def _elapsed(self) -> float:
         return 0.0 if self.started is None else self._clock() - self.started

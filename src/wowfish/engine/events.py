@@ -86,6 +86,16 @@ class Listening(Event):
     best_clip: str  # "" when nothing has scored yet
     best_score: float  # -1.0 when nothing has scored yet
     threshold: float  # the bite_threshold the detector is comparing against
+    recent_clip: str = ""  # the best clip since the last Listening line ("" = silence)
+    recent_score: float = -1.0
+    level_dbfs: float | None = None  # how loud the game's audio is right now
+
+
+@dataclass(frozen=True)
+class Detail(Event):
+    """A diagnostic line: what the bot measured and why it decided what it did."""
+
+    text: str
 
 
 @dataclass(frozen=True)

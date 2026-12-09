@@ -76,6 +76,8 @@ class RunConfig:
     key_hold_ms: int = 60
     lure_cast_s: float = 6.0
     background: bool = False  # fish while another window has focus, borrowing it per fish
+    sound_only: bool = False  # skip the gear icon: listen right after each cast, act on sound
+    bobber_column: bool = False  # skip the gear icon: watch for a golden beam over the bobber
 
 
 @dataclass(frozen=True)

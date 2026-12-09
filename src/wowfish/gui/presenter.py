@@ -56,7 +56,14 @@ def describe(event: ev.Event) -> str:
             return f"No splash within {s:g} s; recasting"
         case ev.Listening(best_clip=clip, best_score=score, threshold=threshold):
             which = f" ({clip})" if clip else ""  # no clip: everything so far was silence
-            return f"Best match so far {max(score, 0.0):.2f}{which}; threshold {threshold:.2f}"
+            line = f"Best match so far {max(score, 0.0):.2f}{which}; threshold {threshold:.2f}"
+            if event.recent_clip:
+                line += f"; just now {event.recent_score:.2f} ({event.recent_clip})"
+            if event.level_dbfs is not None:
+                line += f"; audio {event.level_dbfs:.0f} dBFS"
+            return line
+        case ev.Detail(text=text):
+            return f"  · {text}"
         case ev.Timeout(after_s=s):
             return f"Bobber still there {s:g} s after Interact; recasting"
         case ev.Paused(reason=reason):
