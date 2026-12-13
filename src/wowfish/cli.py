@@ -9,7 +9,7 @@ import typer
 from wowfish import __version__
 from wowfish.commands._common import fail
 
-_STDERR_FORMAT = "<level>{level: <7}</level> {message}"
+_STDERR_FORMAT = "<green>{time:HH:mm:ss}</green>  <level>{level: <7}</level> {message}"
 _FILE_FORMAT = "{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <7} | {name}:{line} | {message}"
 
 app = typer.Typer(

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import queue
-import time
 
 import typer
 from loguru import logger
@@ -19,13 +18,13 @@ from wowfish.engine import events as ev
 from wowfish.engine.engine import build_engine
 from wowfish.engine.thread import EngineThread
 from wowfish.errors import NotSupported
-from wowfish.gui.presenter import describe
+from wowfish.gui.presenter import describe, stamp
 
 
 def _line(event: ev.Event) -> str:
     text = describe(event)
     logger.debug(text)  # the log file keeps the session; the terminal shows it below
-    return f"{time.strftime('%H:%M:%S')}  {text}"
+    return stamp(text)
 
 
 def run(

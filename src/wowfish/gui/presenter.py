@@ -4,6 +4,7 @@ engine thread. No Tk here."""
 from __future__ import annotations
 
 import queue
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -19,6 +20,11 @@ from wowfish.input import keys
 from wowfish.vision.region import FULL, Region
 
 PREVIEW_S = 0.2  # the Fish tab's live picture: five a second
+
+
+def stamp(text: str) -> str:
+    """A log line as the console prints it and the GUI shows it: the wall-clock time first."""
+    return f"{time.strftime('%H:%M:%S')}  {text}"
 
 
 def describe(event: ev.Event) -> str:
@@ -255,8 +261,9 @@ class Presenter:
                 if isinstance(event, ev.Scores):  # the graph's feed: not a log line
                     self._add_scores(event)
                     continue
-                lines.append(describe(event))
-                logger.debug(lines[-1])
+                text = describe(event)
+                logger.debug(text)  # the log file adds its own time
+                lines.append(stamp(text))
                 self._apply(event)
             newest = getattr(self._thread.engine, "preview", None)  # the live picture's slot
             if newest is not None:
@@ -267,7 +274,7 @@ class Presenter:
             self.preview = replace(self.preview, scan=None)  # stopped mid-scan: no bar left up
         while True:
             try:
-                lines.append(self._failures.get_nowait())
+                lines.append(stamp(self._failures.get_nowait()))
             except queue.Empty:
                 break
         return View(

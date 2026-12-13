@@ -9,6 +9,7 @@ import itertools
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import tomllib
@@ -480,6 +481,35 @@ def test_macos_listens_to_blackhole(monkeypatch, tmp_path):
         devices.open_loopback("")
     assert devices.MAC_NO_GAME_AUDIO in p.prerequisites()
     assert p.default_device() is None  # the microphone is never offered as the default
+
+
+def test_gui_log_lines_carry_the_time(monkeypatch, tmp_path):
+    """Every line the Fish tab's log shows, an engine event or a failed Start, begins with the
+    wall-clock time, the way `wowfish run` prints it; the log file gets the bare text."""
+    import queue
+
+    monkeypatch.setenv("WOWFISH_HOME", str(tmp_path))
+
+    def no_engine(*args, **kwargs):
+        raise RuntimeError("no game")
+
+    p = Presenter(build_engine=no_engine)
+    p.start(window=None)
+    events: queue.Queue = queue.Queue()
+    events.put(ev.Caught(1.0))
+    p._thread = SimpleNamespace(
+        events=events, engine=SimpleNamespace(preview=None), is_alive=lambda: False
+    )
+    debug: list[str] = []
+    sink = logger.add(lambda m: debug.append(m.record["message"]), level="DEBUG")
+    try:
+        lines = p.poll().new_lines
+    finally:
+        logger.remove(sink)
+    stamp_re = r"\d\d:\d\d:\d\d  "
+    assert [line[10:] for line in lines] == [describe(ev.Caught(1.0)), "Cannot start: no game"]
+    assert all(re.match(stamp_re, line) for line in lines)
+    assert describe(ev.Caught(1.0)) in debug
 
 
 def test_audio_follows_the_picked_window():
