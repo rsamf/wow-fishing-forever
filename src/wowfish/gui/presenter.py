@@ -12,7 +12,7 @@ from typing import Any
 from loguru import logger
 
 from wowfish.audio import AudioUnavailable
-from wowfish.config import Config, load_config, save_config
+from wowfish.config import Config, Keypress, keypress_problems, load_config, save_config
 from wowfish.engine import events as ev
 from wowfish.engine.state import State
 from wowfish.engine.thread import EngineThread
@@ -46,8 +46,8 @@ def describe(event: ev.Event) -> str:
             return f"Pressed {key} to jump"
         case ev.KeyPressed(key=key, why="quit"):
             return f"Pressed {key} to quit the game"
-        case ev.KeyPressed(key=key, why="lure"):
-            return f"Pressed {key} to put the lure on"
+        case ev.KeyPressed(key=key, why="renew"):
+            return f"Pressed {key} to renew a buff or lure"
         case ev.KeyPressed(key=key):
             return f"Pressed {key} to interact"
         case ev.Caught():
@@ -114,7 +114,7 @@ class Presenter:
         self._build_engine = build_engine or real_build
         self.audio_follows_window: bool = audio_follows_window()
 
-        self.cfg: Config = load_config()[0]
+        self.cfg: Config = self._load(log=True)
         self._failures: queue.Queue[str] = queue.Queue()  # what Start could not do
         self._thread: EngineThread | None = None
         self.state = State.IDLE.name
@@ -131,22 +131,55 @@ class Presenter:
     # -- config -----------------------------------------------------------------------------
 
     def reload(self) -> None:
-        self.cfg = load_config()[0]
+        self.cfg = self._load()
 
-    def save_keys(
-        self, cast_key: str, interact_key: str, quit_key: str = "", lure_key: str = ""
-    ) -> None:
+    @staticmethod
+    def _load(log: bool = False) -> Config:
+        cfg, warnings = load_config()
+        if log:  # once, when the window opens: e.g. an older setting converted
+            for warning in warnings:
+                logger.warning(warning)
+        return cfg
+
+    def save_keys(self, cast_key: str, interact_key: str, quit_key: str = "") -> None:
         cast, interact = keys.normalize_key(cast_key), keys.normalize_key(interact_key)
-        quit_, lure = keys.normalize_key(quit_key), keys.normalize_key(lure_key)  # "" = none
-        for name in (cast, interact, *(k for k in (quit_, lure) if k)):
+        quit_ = keys.normalize_key(quit_key)  # "" = none
+        for name in (cast, interact, *([quit_] if quit_ else [])):
             if not keys.is_supported_key(name):
                 raise ValueError(f"unsupported key {name!r}: use a letter, digit, F1-F12, or space")
         self.reload()
-        game = replace(
-            self.cfg.game, cast_key=cast, interact_key=interact, quit_key=quit_, lure_key=lure
-        )
+        game = replace(self.cfg.game, cast_key=cast, interact_key=interact, quit_key=quit_)
         save_config(replace(self.cfg, game=game))
         self.reload()
+
+    @staticmethod
+    def parse_keypresses(rows: list[tuple[str, str, str]]) -> tuple[Keypress, ...]:
+        """The Setup tab's rows (key, every minutes, wait seconds, all as typed) as entries, in
+        order, rows left blank skipped. Raises ValueError naming the row that is not numbers."""
+        entries: list[Keypress] = []
+        for n, (key, minutes, cast_s) in enumerate(rows, 1):
+            key, minutes, cast_s = key.strip(), minutes.strip(), cast_s.strip()
+            if not (key or minutes or cast_s):
+                continue
+            try:
+                entries.append(Keypress(keys.normalize_key(key), float(minutes), float(cast_s)))
+            except ValueError:
+                raise ValueError(f"row {n}: every and wait must be numbers") from None
+        return tuple(entries)
+
+    def save_keypresses(self, rows: list[tuple[str, str, str]]) -> tuple[Keypress, ...]:
+        """Check and save the Setup tab's rows as game.keypress; the bot uses them from the next
+        Start. Raises ValueError with a plain message naming the row."""
+        entries = self.parse_keypresses(rows)
+        problems = keypress_problems(entries)
+        if problems:
+            n, problem = problems[0]
+            field_name, rule = problem.split(" ", 1)
+            raise ValueError(f"row {n}: {field_name.replace('_', ' ')} {rule}")
+        self.reload()
+        save_config(replace(self.cfg, game=replace(self.cfg.game, keypress=entries)))
+        self.reload()
+        return entries
 
     def save_session_minutes(self, minutes: int) -> None:
         if minutes < 0:

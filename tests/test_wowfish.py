@@ -49,9 +49,12 @@ from wowfish.config import (
     AudioConfig,
     BehaviorConfig,
     Config,
+    ConfigError,
     GameConfig,
+    Keypress,
     RunConfig,
     VisionConfig,
+    add_missing_settings,
     ensure_config_file,
     load_config,
     save_config,
@@ -100,6 +103,11 @@ def test_default_config_matches_code_defaults(tmp_path):
 
     save_config(from_file, path)
     assert load_config(path) == (from_file, [])
+
+    presses = (Keypress("3", 5.0, 6.0), Keypress("4", 30.0, 12.0))
+    with_presses = replace(from_file, game=replace(from_file.game, keypress=presses))
+    save_config(with_presses, path)
+    assert load_config(path) == (with_presses, [])
 
 
 def test_older_config_gains_new_settings_at_launch(tmp_path, monkeypatch):
@@ -158,6 +166,83 @@ def test_older_config_gains_new_settings_at_launch(tmp_path, monkeypatch):
     path.write_text(old)  # if the merge ever changed a value already there, nothing is written
     monkeypatch.setattr(tomlkit, "dumps", lambda doc: 'cast_key = "7"\n')
     assert launch() == old
+
+
+def test_timed_keypresses_load_validate_and_replace_the_lure(tmp_path):
+    """[[game.keypress]] entries load in order with their defaults filled in, the inline-table
+    form the GUI writes is the same, and each rule (a supported key, a positive interval, a wait
+    of 0 or more, no key twice) names the entry it failed on. An older file's lure_key becomes
+    the first entry, with a warning saying so; an empty lure_key and its companions are ignored
+    without a word."""
+    path = tmp_path / "config.toml"
+
+    def load(text: str) -> tuple[Config, list[str]]:
+        path.write_text(text)
+        return load_config(path)
+
+    blocks = (
+        '[game]\ncast_key = "1"\n\n'
+        '[[game.keypress]]\nkey = "3"\nevery_minutes = 5\n\n'
+        '[[game.keypress]]\nkey = "F4"\nevery_minutes = 30\ncast_s = 12\n'
+    )
+    cfg, warnings = load(blocks)
+    assert warnings == []
+    assert cfg.game.keypress == (Keypress("3", 5.0, 6.0), Keypress("F4", 30.0, 12.0))
+    inline = (
+        '[game]\nkeypress = [{ key = "3", every_minutes = 5 }, '
+        '{ key = "F4", every_minutes = 30, cast_s = 12 }]\n'
+    )
+    assert load(inline) == (cfg, [])
+
+    bad = {
+        'key = "ctrl"': "game.keypress[1].key must be a supported key name",
+        'key = "3"\nevery_minutes = 0': "game.keypress[1].every_minutes must be positive",
+        'key = "3"\ncast_s = -1': "game.keypress[1].cast_s must be 0 or positive",
+        "every_minutes = 5": "game.keypress[1].key is required",
+        'key = "3"\n[[game.keypress]]\nkey = "3"': "game.keypress[2].key is already used",
+        "key = 3": "game.keypress[1].key must be str, got int",
+    }
+    for body, message in bad.items():
+        with pytest.raises(ConfigError, match=re.escape(message)):
+            load(f"[[game.keypress]]\n{body}\n")
+    with pytest.raises(ConfigError, match=re.escape("game.keypress must be a list of tables")):
+        load("[game]\nkeypress = 3\n")
+
+    old = (
+        '[game]\nlure_key = "3"\nlure_minutes = 5\n\n'
+        "[run]\nlure_cast_s = 8\n\n"
+        '[[game.keypress]]\nkey = "4"\n'
+    )
+    cfg, warnings = load(old)
+    assert cfg.game.keypress == (Keypress("3", 5.0, 8.0), Keypress("4", 10.0, 6.0))
+    assert warnings == [
+        'game.lure_key is now a [[game.keypress]] entry (key "3", every 5 min, wait 8 s); '
+        "saving on the Setup tab writes the new form"
+    ]
+    quiet = '[game]\nlure_key = ""\nlure_minutes = 10.0\n\n[run]\nlure_cast_s = 6.0\n'
+    cfg, warnings = load(quiet)
+    assert (cfg.game.keypress, warnings) == ((), [])
+
+
+def test_new_game_settings_land_before_the_keypress_blocks(tmp_path, monkeypatch):
+    """A setting added to [game] in a later release goes in with the other [game] keys, not after
+    a [[game.keypress]] block, where TOML would read it as part of that entry."""
+    template = tmp_path / "default_config"
+    template.write_text(
+        default_config_path()
+        .read_text()
+        .replace('cast_key = "1"\n', 'cast_key = "1"\n# A later setting.\nlater = 1\n')
+    )
+    monkeypatch.setattr("wowfish.config.default_config_path", lambda: template)
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[game]\ncast_key = "7"\n\n[[game.keypress]]\nkey = "3"\n\n[vision]\nmatch_width = 1920\n'
+    )
+    added = add_missing_settings(path)
+    assert "game.later" in added
+    merged = tomllib.loads(path.read_text())
+    assert merged["game"]["later"] == 1
+    assert merged["game"]["keypress"] == [{"key": "3"}]
 
 
 def test_logging_works_without_stderr(tmp_path, monkeypatch):
@@ -512,6 +597,36 @@ def test_gui_log_lines_carry_the_time(monkeypatch, tmp_path):
     assert describe(ev.Caught(1.0)) in debug
 
 
+def test_setup_tab_saves_timed_keypress_rows_or_names_the_bad_one(monkeypatch, tmp_path):
+    """The Setup tab's rows, as typed, become game.keypress in order, blank rows skipped and the
+    old lure dropped from the file; a row that breaks a rule is refused with a message naming the
+    row, and nothing is written."""
+    monkeypatch.setenv("WOWFISH_HOME", str(tmp_path))
+    path = tmp_path / "config" / "config.toml"
+    path.parent.mkdir()
+    path.write_text('[game]\nlure_key = "3"\n')
+    p = Presenter(build_engine=lambda *a, **k: None)
+    assert p.cfg.game.keypress == (Keypress("3", 10.0, 6.0),)
+
+    saved = p.save_keypresses([("", "", ""), (" F4 ", "5", "6"), ("5", "30", "12.5")])
+    assert saved == (Keypress("f4", 5.0, 6.0), Keypress("5", 30.0, 12.5))
+    assert p.cfg.game.keypress == saved
+    written = tomllib.loads(path.read_text())
+    assert "lure_key" not in written["game"]
+    assert written["game"]["keypress"][1] == {"key": "5", "every_minutes": 30.0, "cast_s": 12.5}
+
+    for rows, message in (
+        ([("3", "ten", "6")], "row 1: every and wait must be numbers"),
+        ([("3", "10", "6"), ("ctrl", "10", "6")], "row 2: key must be a supported key name"),
+        ([("3", "0", "6")], "row 1: every minutes must be positive"),
+        ([("3", "10", "-1")], "row 1: cast s must be 0 or positive"),
+        ([("3", "10", "6"), ("3", "5", "6")], "row 2: key is already used by an earlier entry"),
+    ):
+        with pytest.raises(ValueError, match=re.escape(message)):
+            p.save_keypresses(rows)
+    assert load_config(path)[0].game.keypress == saved
+
+
 def test_audio_follows_the_picked_window():
     """Linux hears the stream of the picked window's process, or of a process it started (the
     way Windows captures a process tree), and never a stream that merely has the game's name. A
@@ -580,6 +695,7 @@ class _Pond:
         self.focus_log: list[object] = []  # every focus change the bot made, in order
         self.pressed_into: list[str] = []  # the window in front at each key press
         self.pressed: list[tuple[float, str, float]] = []  # time, key, hold
+        self.pressed_with_bobber: list[str] = []  # keys pressed while a bobber was out
         self.bites: list[float] = []
         self.cleared: list[float] = []  # when the engine dropped the buffered audio
         self.engine: FishingEngine | None = None  # set by _fish
@@ -615,6 +731,8 @@ class _Pond:
     def press_key(self, key: str, hold_s: float) -> None:
         self.pressed.append((self.t, key, hold_s))
         self.pressed_into.append(self.front)
+        if self.bobber:
+            self.pressed_with_bobber.append(key)
         if key in ("1", "f"):
             self.bobber = key == "1"
             self.cast_at = self.t
@@ -954,19 +1072,22 @@ def test_session_limit_quits_the_game_only_when_asked():
     assert any("left it running" in line for line in lines)
 
 
-def test_lure_is_put_on_first_and_renewed_when_it_runs_out():
-    """With a lure key set, the bot presses it before the very first cast, waits out its cast
-    time, and presses it again once lure_minutes have passed, never sooner and never more than
-    one cast cycle later. Without a lure key it never presses one."""
-    game = GameConfig(lure_key="3", lure_minutes=1.0)
-    pond, lines = _fish(BehaviorConfig(), 200 / 60, game)
-    lures = [t for t, key, _ in pond.pressed if key == "3"]
-    (first_t, first_key, _), (cast_t, cast_key, _) = pond.pressed[:2]
-    assert (first_key, cast_key) == ("3", "1") and first_t < 1  # lure first, then cast
-    assert cast_t - first_t >= RunConfig().lure_cast_s - 1e-6  # ...after its cast time
-    assert len(lures) >= 3
-    for before, after in itertools.pairwise(lures):
-        assert 60.0 <= after - before <= 60.0 + RunConfig().lure_cast_s + 10.0, lures
-    assert "Pressed 3 to put the lure on" in lines
-    pond, _ = _fish(BehaviorConfig(), 200 / 60)
-    assert "3" not in {k for _, k, _ in pond.pressed}
+def test_timed_keys_are_pressed_between_casts_each_on_its_own_clock():
+    """With timed keypresses set, every one is pressed before the very first cast, in list order,
+    each waited out before the next key; then each is pressed again once its own interval has
+    passed, never sooner and never more than one cast cycle later, and only between casts: no
+    renewal lands while a bobber is out. Without any, nothing but cast and Interact is pressed."""
+    game = GameConfig(keypress=(Keypress("3", 1.0, 6.0), Keypress("4", 2.0, 2.0)))
+    pond, lines = _fish(BehaviorConfig(), 5, game)
+    (t3, k3, _), (t4, k4, _), (t1, k1, _) = pond.pressed[:3]
+    assert (k3, k4, k1) == ("3", "4", "1") and t3 < 1
+    assert t4 - t3 >= 6.0 - 1e-6 and t1 - t4 >= 2.0 - 1e-6  # each wait, then the cast
+    for key, every, slack in (("3", 60.0, 8.0), ("4", 120.0, 8.0)):
+        presses = [t for t, k, _ in pond.pressed if k == key]
+        assert len(presses) >= 2, key
+        for before, after in itertools.pairwise(presses):
+            assert every <= after - before <= every + slack + 10.0, (key, presses)
+    assert set(pond.pressed_with_bobber) <= {"f"}
+    assert "Pressed 3 to renew a buff or lure" in lines
+    pond, _ = _fish(BehaviorConfig(), 5)
+    assert {k for _, k, _ in pond.pressed} == {"1", "f"}

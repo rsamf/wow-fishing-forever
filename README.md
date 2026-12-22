@@ -115,16 +115,32 @@ In the game:
 4. Type `/console SoftTargetIconGameObject 1` once. This shows the gold gear icon over your
    bobber whenever it is close enough to interact with.
 5. *Options > Sound*: set **Ambience** and **Music** to 0 and keep **Sound Effects** up.
-6. Optional, a lure: make a macro and put it on an action bar key, then set that key as the
-   **Lure key** on the Setup tab (or `lure_key` in the config):
+6. Optional, lures and buffs: make a macro for each and put it on an action bar key. A lure macro
+   puts the lure on the fishing pole in your main hand:
 
+       #showtooltip
        /use Shiny Bauble
        /use 16
 
-   `/use 16` puts the lure on the fishing pole in your main hand. The bot presses the key before
-   its first cast and again every `lure_minutes` (default 10), when the buff runs out. If the lure
-   is not in your bags, the macro does nothing and fishing carries on.
+   The Setup tab's **Lure macros** link lists this macro for every lure, ready to copy. A
+   +Fishing food macro is just `/use Rockscale Cod` (or whatever you eat). Then list the keys
+   under **Buffs and lures** on the Setup tab, or as `[[game.keypress]]` entries in the config
+   file, each with how long the buff lasts and how long to wait after the press before casting:
 
+       [[game.keypress]]
+       key = "3"
+       every_minutes = 10   # Shiny Bauble
+       cast_s = 6
+
+       [[game.keypress]]
+       key = "4"
+       every_minutes = 30   # food: the buff comes after about 10 s of eating
+       cast_s = 12
+
+   The bot presses every key before its first cast and each one again when its time is up, only
+   between casts, so no cast or loot is interrupted. If an item is not in your bags, the macro
+   does nothing and fishing carries on. An older config's `lure_key`, `lure_minutes` and
+   `lure_cast_s` still load as the first entry; saving on the Setup tab writes the new form.
 
 **Note to Linux users**: On GNOME, the first synthetic key press opens a "Remote Desktop" dialog. Switch on *Allow Remote Interaction* and click *Share*. Until you do, key presses are silently dropped.
 

@@ -22,7 +22,7 @@ from wowfish.capture import (
     macos,
     refresh_window,
 )
-from wowfish.config import Config
+from wowfish.config import Config, Keypress
 from wowfish.engine import events as ev
 from wowfish.engine.behavior import Behavior
 from wowfish.engine.state import State
@@ -124,7 +124,8 @@ class FishingEngine:
         self._last_listen = 0.0
         self._last_scores_sent = 0.0
         self._best_heard: tuple[str, float] = ("", -1.0)  # best clip score since the icon was found
-        self._lure_at: float | None = None  # when the lure last finished applying
+        # per game.keypress entry: when its last press finished applying; None = not yet
+        self._renewed_at: list[float | None] = [None] * len(cfg.game.keypress)
 
     # -- public ------------------------------------------------------------------------------
 
@@ -272,9 +273,10 @@ class FishingEngine:
             self.capturer.open(found)
 
     def _cast(self, now: float) -> None:
-        if self._lure_due(now):
-            self._apply_lure()
-            return  # still IDLE: the next step casts
+        due = self._due_keypress(now)
+        if due is not None:
+            self._renew(*due)
+            return  # still IDLE: the next step renews the next one that is due, or casts
         self._follow_window()
         if self.behavior.jump():
             self._press(self.cfg.behavior.jump_key, "jump")
@@ -447,25 +449,29 @@ class FishingEngine:
             self._emit(ev.Timeout(self._t(), "loot", self.cfg.run.loot_timeout_s))
             self._miss("The bobber did not go away after Interact")
 
-    # -- lure --------------------------------------------------------------------------------
+    # -- timed keypresses (lures, food, buffs) -------------------------------------------------
 
-    def _lure_due(self, now: float) -> bool:
-        if not self.cfg.game.lure_key:
-            return False
-        return self._lure_at is None or now - self._lure_at >= self.cfg.game.lure_minutes * 60.0
+    def _due_keypress(self, now: float) -> tuple[int, Keypress] | None:
+        """The first game.keypress entry, in list order, never pressed yet or whose buff has run
+        out; None when nothing is due."""
+        for i, kp in enumerate(self.cfg.game.keypress):
+            last = self._renewed_at[i]
+            if last is None or now - last >= kp.every_minutes * 60.0:
+                return i, kp
+        return None
 
-    def _apply_lure(self) -> None:
-        """Press the lure macro and wait out its cast. The bot cannot see the bags or the buff,
-        so the macro does nothing when the lure is missing and this just refreshes on a timer."""
-        key, wait = self.cfg.game.lure_key, self.cfg.run.lure_cast_s
-        self._press(key, "lure")
+    def _renew(self, i: int, kp: Keypress) -> None:
+        """Press one timed key and wait out its cast (or meal). Only called between casts, so no
+        cast or loot is interrupted. The bot cannot see the bags or the buff, so a missing item
+        means the macro does nothing and this just presses on a timer."""
+        self._press(kp.key, "renew")
         self._change(
             State.IDLE,
-            f"Pressed {key} to put the lure on the pole",
-            f"Casting in {wait:g} s; the lure is renewed every {self.cfg.game.lure_minutes:g} min",
+            f"Pressed {kp.key} to renew a buff or lure",
+            f"Casting in {kp.cast_s:g} s; it is renewed every {kp.every_minutes:g} min",
         )
-        self._wait(wait)
-        self._lure_at = self._clock()
+        self._wait(kp.cast_s)
+        self._renewed_at[i] = self._clock()
 
     # -- helpers -----------------------------------------------------------------------------
 

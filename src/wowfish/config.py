@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 import tomllib
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import MISSING, asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +16,7 @@ from tomlkit.items import Comment, Key, Table, Whitespace
 
 from wowfish import paths
 from wowfish.assets import default_config_path
-from wowfish.input.keys import is_supported_key
+from wowfish.input.keys import is_supported_key, normalize_key
 
 _LINE_RE = re.compile(r"\(at line (\d+), column \d+\)")
 
@@ -27,6 +27,10 @@ RETIRED_KEYS = {
     ("vision", "icon_size_px"),
     ("vision", "icon_native_size"),
     ("vision", "icon_threshold"),
+    # the one lure became the [[game.keypress]] list; load_config converts a lure still set
+    ("game", "lure_key"),
+    ("game", "lure_minutes"),
+    ("run", "lure_cast_s"),
 }
 
 
@@ -43,15 +47,21 @@ class ConfigError(Exception):
 
 
 @dataclass(frozen=True)
+class Keypress:
+    """A key pressed between casts on a timer: a lure macro, +Fishing food, any buff."""
+
+    key: str
+    every_minutes: float = 10.0  # how long the buff lasts; the key is pressed again after
+    cast_s: float = 6.0  # how long to wait after the press before casting (the cast or the meal)
+
+
+@dataclass(frozen=True)
 class GameConfig:
     cast_key: str = "1"
     interact_key: str = "f"
     session_minutes: int = 0
     quit_key: str = ""  # an action bar /quit macro, pressed when session_minutes runs out
-    # Keybind for a macro that puts a lure (e.g. a bauble) on the fishing pole. "" = no lure.
-    lure_key: str = ""
-    # How long the lure lasts; it is put on again once this has passed.
-    lure_minutes: float = 10.0
+    keypress: tuple[Keypress, ...] = ()  # pressed in this order, each when its time is up
 
 
 @dataclass(frozen=True)
@@ -74,7 +84,6 @@ class RunConfig:
     pause_min_s: float = 0.5
     pause_max_s: float = 2.0
     key_hold_ms: int = 60
-    lure_cast_s: float = 6.0
     background: bool = False  # fish while another window has focus, borrowing it per fish
 
 
@@ -108,6 +117,8 @@ _SECTIONS: dict[str, type] = {
     "run": RunConfig,
     "behavior": BehaviorConfig,
 }
+# Settings that are a list of tables, and the class each table builds.
+_LIST_FIELDS: dict[tuple[str, str], type] = {("game", "keypress"): Keypress}
 
 
 def ensure_config_file(path: Path | None = None) -> bool:
@@ -207,11 +218,12 @@ def load_config(path: Path | None = None) -> tuple[Config, list[str]]:
 
     warnings: list[str] = []
     built: dict[str, Any] = {}
-    for section, cls in _SECTIONS.items():
-        table = raw.pop(section, {})
-        if not isinstance(table, dict):
+    for section in _SECTIONS:
+        if not isinstance(raw.get(section, {}), dict):
             raise ConfigError(path, f"[{section}] must be a table")
-        built[section] = _build_section(path, section, cls, table, warnings)
+    _convert_lure(path, raw, warnings)
+    for section, cls in _SECTIONS.items():
+        built[section] = _build_section(path, section, cls, raw.pop(section, {}), warnings)
     for leftover in raw:
         warnings.append(f"unknown section [{leftover}] ignored")
     cfg = Config(**built)
@@ -222,6 +234,34 @@ def load_config(path: Path | None = None) -> tuple[Config, list[str]]:
 def save_config(cfg: Config, path: Path | None = None) -> None:
     path = path or paths.config_file()
     path.write_text(to_toml(cfg))
+
+
+def _convert_lure(path: Path, raw: dict[str, Any], warnings: list[str]) -> None:
+    """Turn an older file's lure_key / lure_minutes / lure_cast_s into the first [[game.keypress]]
+    entry, in place, and say so. The keys stay in `raw`; RETIRED_KEYS keeps them quiet."""
+    game, run = raw.get("game", {}), raw.get("run", {})
+    key = game.get("lure_key", "")
+    if not isinstance(key, str):
+        raise ConfigError(path, f"game.lure_key must be str, got {type(key).__name__}")
+    if not key:
+        return
+    entry: dict[str, Any] = {"key": key}
+    for name, source, field_name in (
+        ("lure_minutes", game, "every_minutes"),
+        ("lure_cast_s", run, "cast_s"),
+    ):
+        if name in source:
+            entry[field_name] = source[name]
+    others = game.get("keypress", [])
+    if not isinstance(others, list):
+        raise ConfigError(path, "game.keypress must be a list of tables")
+    game["keypress"] = [entry, *others]
+    kp = _build_section(path, "game.keypress[1]", Keypress, entry, warnings)
+    warnings.append(
+        f'game.lure_key is now a [[game.keypress]] entry (key "{kp.key}", every '
+        f"{kp.every_minutes:g} min, wait {kp.cast_s:g} s); saving on the Setup tab writes the "
+        "new form"
+    )
 
 
 def _build_section(
@@ -235,6 +275,10 @@ def _build_section(
         if key not in known:
             warnings.append(f"unknown key {section}.{key} ignored")
             continue
+        if (section, key) in _LIST_FIELDS:
+            item_cls = _LIST_FIELDS[section, key]
+            kwargs[key] = _build_list(path, f"{section}.{key}", item_cls, value, warnings)
+            continue
         expected = _expected_type(known[key].type)
         if expected is float and isinstance(value, int) and not isinstance(value, bool):
             value = float(value)
@@ -244,6 +288,23 @@ def _build_section(
             )
         kwargs[key] = value
     return cls(**kwargs)
+
+
+def _build_list(
+    path: Path, name: str, cls: type, value: Any, warnings: list[str]
+) -> tuple[Any, ...]:
+    """Build `cls` from each table of a [[name]] list; a field without a default is required."""
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise ConfigError(path, f"{name} must be a list of tables")
+    required = [f.name for f in fields(cls) if f.default is f.default_factory is MISSING]
+    built = []
+    for n, item in enumerate(value, 1):
+        where = f"{name}[{n}]"
+        for field_name in required:
+            if field_name not in item:
+                raise ConfigError(path, f"{where}.{field_name} is required")
+        built.append(_build_section(path, where, cls, item, warnings))
+    return tuple(built)
 
 
 def _expected_type(annotation: Any) -> type:
@@ -261,9 +322,8 @@ def _validate(path: Path, cfg: Config) -> None:
     check(cfg.game.session_minutes >= 0, "game.session_minutes", "must be 0 (forever) or positive")
     q = cfg.game.quit_key
     check(not q or is_supported_key(q), "game.quit_key", "must be empty or a supported key name")
-    lk = cfg.game.lure_key
-    check(not lk or is_supported_key(lk), "game.lure_key", "must be empty or a supported key name")
-    check(cfg.game.lure_minutes > 0, "game.lure_minutes", "must be positive")
+    for n, problem in keypress_problems(cfg.game.keypress):
+        raise ConfigError(path, f"game.keypress[{n}].{problem}")
     v, a = cfg.vision, cfg.audio
     check(v.match_width >= 320, "vision.match_width", "must be at least 320")
     check(0.0 < a.bite_threshold <= 1.0, "audio.bite_threshold", "must be in (0, 1]")
@@ -274,7 +334,6 @@ def _validate(path: Path, cfg: Config) -> None:
     check(r.loot_timeout_s > 0, "run.loot_timeout_s", "must be positive")
     check(r.pause_min_s >= 0, "run.pause_min_s", "must be 0 or positive")
     check(r.pause_min_s <= r.pause_max_s, "run.pause_min_s", "must not exceed run.pause_max_s")
-    check(r.lure_cast_s >= 0, "run.lure_cast_s", "must be 0 or positive")
     check(10 <= r.key_hold_ms <= 500, "run.key_hold_ms", "must be between 10 and 500")
     b = cfg.behavior
     for lo, hi in (
@@ -292,6 +351,25 @@ def _validate(path: Path, cfg: Config) -> None:
         "must be 0 or positive and leave run.key_hold_ms - jitter at 10 or more",
     )
     check(is_supported_key(b.jump_key), "behavior.jump_key", "must be a supported key name")
+
+
+def keypress_problems(entries: tuple[Keypress, ...]) -> list[tuple[int, str]]:
+    """What is wrong with each timed keypress, as (1-based entry number, "field rule") pairs, so
+    the config file and the Setup tab judge them by the same rules. Empty = all fine."""
+    problems: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for n, kp in enumerate(entries, 1):
+        name = normalize_key(kp.key)
+        if not is_supported_key(kp.key):
+            problems.append((n, "key must be a supported key name"))
+        elif name in seen:
+            problems.append((n, "key is already used by an earlier entry"))
+        seen.add(name)
+        if not kp.every_minutes > 0:
+            problems.append((n, "every_minutes must be positive"))
+        if not kp.cast_s >= 0:
+            problems.append((n, "cast_s must be 0 or positive"))
+    return problems
 
 
 def to_toml(cfg: Config) -> str:

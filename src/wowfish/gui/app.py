@@ -42,6 +42,7 @@ class App:
     def tick(self) -> None:
         view = self.p.poll()
         self.fish.render(view)
+        self.setup.refresh()
 
     def _tick(self) -> None:
         try:
