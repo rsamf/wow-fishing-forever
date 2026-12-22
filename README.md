@@ -81,12 +81,11 @@ Clone and run in place:
 macOS cannot record one app's sound, and it keeps the screen and the keyboard behind privacy
 permissions, so a Mac needs a few one-time steps:
 
-1. **Audio.** Install [BlackHole 2ch](https://existential.audio/blackhole/). In *Audio MIDI
-   Setup*, click **+** > *Create Multi-Output Device*, tick your speakers (or headphones) and
-   BlackHole 2ch, and choose that device in *System Settings > Sound > Output*, so you still
-   hear the game. wowfish listens to BlackHole by itself; to use another device, pick it on the
-   Setup tab and click *Use this device* (this sets `audio.device`). Without BlackHole or
-   another virtual device the bot does not start: it never falls back to the microphone.
+1. Install [BlackHole 2ch](https://existential.audio/blackhole/). 
+2. In *Audio MIDI Setup*, click **+** > *Create Multi-Output Device*
+3. Tick your speakers (or headphones) and BlackHole 2ch.
+4. In WoW's settings, go to *Audio > Output Device* and select *Multi-Output Device*.
+5. In the wowfish Setup tab, ensure that BlackHole 2ch is selected.
 2. **Permissions.** macOS grants them to the app wowfish runs in: Terminal (double-clicking
    `wowfish-gui` opens it in Terminal too), or iTerm and the like. In *System Settings > Privacy
    & Security*, switch that app on under:
@@ -98,8 +97,6 @@ permissions, so a Mac needs a few one-time steps:
    macOS 15 also asks whether Terminal may "bypass the system private window picker" when the
    bot first looks at the game, and again about once a month; click *Allow*.
 
-macOS support is new: it has been tested on macOS 15 in a virtual machine with a stand-in game
-window, not yet in WoW on a real Mac. Please open an issue if it misbehaves.
 
 ## Go Fish
 
