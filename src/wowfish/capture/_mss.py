@@ -1,4 +1,5 @@
-"""Windows/macOS: grab a window area with mss (window discovery arrives with the runtime)."""
+"""Windows: grab a window area off the screen with mss (window discovery arrives with the
+runtime). macOS reads the screen through CoreGraphics instead, at full resolution."""
 
 from __future__ import annotations
 

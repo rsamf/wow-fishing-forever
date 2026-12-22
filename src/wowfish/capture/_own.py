@@ -1,5 +1,6 @@
-"""Read a window's own pixels rather than the screen area it sits on, so the game is still seen
-while another window covers it (Windows PrintWindow, macOS CGWindowListCreateImage)."""
+"""Grab the whole window in one picture and cut boxes out of it: the window's own pixels, so the
+game is still seen while another window covers it (Windows PrintWindow, macOS
+CGWindowListCreateImage), or the screen where the window is (macOS, at full resolution)."""
 
 from __future__ import annotations
 
@@ -9,25 +10,26 @@ import numpy as np
 
 from wowfish.capture import Box, WindowRef
 
+MINIMIZED = "cannot read {title}; is it minimized? Keep the game window open"
+
 
 class WindowPixelsCapturer:
-    def __init__(self, snapshot: Callable[[int], np.ndarray | None]) -> None:
-        self._snapshot = snapshot  # window handle -> the whole window as BGR, or None
+    def __init__(
+        self, snapshot: Callable[[WindowRef], np.ndarray | None], missing: str = MINIMIZED
+    ) -> None:
+        self._snapshot = snapshot  # the window -> the whole window as BGR, or None
+        self._missing = missing  # the error when it is None, with {title} filled in
         self._window: WindowRef | None = None
 
     def open(self, window: WindowRef) -> None:
-        if window.handle is None:
-            raise ValueError("reading a window's own pixels needs WindowRef.handle")
         self._window = window
 
     def grab(self, box: Box | None = None) -> np.ndarray:
-        if self._window is None or self._window.handle is None:
+        if self._window is None:
             raise RuntimeError("capturer is not open")
-        frame = self._snapshot(self._window.handle)
+        frame = self._snapshot(self._window)
         if frame is None:
-            raise RuntimeError(
-                f"cannot read {self._window.title!r}; is it minimized? Keep the game window open"
-            )
+            raise RuntimeError(self._missing.format(title=repr(self._window.title)))
         if box is None:
             return frame
         x, y, w, h = box

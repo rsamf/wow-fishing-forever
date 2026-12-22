@@ -1,8 +1,9 @@
 """macOS: find a window in CoreGraphics' window list and check the Screen Recording permission.
 
 ctypes only (no pyobjc), loaded on first use so this module imports on every OS. Window bounds
-are global points with a top-left origin, the space mss grabs at nominal resolution, so a
-WindowRef from here has scale 1.0 and MssCapturer grabs it as is.
+are global points with a top-left origin; a WindowRef from here keeps left/top in points and
+has width/height in pixels at the display's backing scale (2.0 on Retina), which is what the
+grabs below return, so the gear is seen at its real size.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import os
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import cache
 from typing import Any
 
@@ -27,6 +29,7 @@ APPLICATION_SERVICES = (
 ON_SCREEN_ONLY = 1 << 0  # kCGWindowListOptionOnScreenOnly
 EXCLUDE_DESKTOP = 1 << 4  # kCGWindowListExcludeDesktopElements
 INCLUDING_WINDOW = 1 << 3  # kCGWindowListOptionIncludingWindow: just the window asked for
+BOUNDS_IGNORE_FRAMING = 1 << 0  # kCGWindowImageBoundsIgnoreFraming: the window without its shadow
 UTF8 = 0x08000100  # kCFStringEncodingUTF8
 SINT64 = 4  # kCFNumberSInt64Type
 DOUBLE = 13  # kCFNumberDoubleType
@@ -80,6 +83,20 @@ def frameworks() -> tuple[Any, Any]:
         (cf.CFRelease, [vp], None),
         (cg.CGWindowListCopyWindowInfo, [ctypes.c_uint32, ctypes.c_uint32], vp),
         (cg.CGRectMakeWithDictionaryRepresentation, [vp, ctypes.POINTER(CGRect)], ctypes.c_bool),
+        (
+            cg.CGGetDisplaysWithRect,
+            [
+                CGRect,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+            ],
+            ctypes.c_int32,
+        ),
+        (cg.CGDisplayCopyDisplayMode, [ctypes.c_uint32], vp),
+        (cg.CGDisplayModeGetPixelWidth, [vp], ctypes.c_size_t),
+        (cg.CGDisplayModeGetWidth, [vp], ctypes.c_size_t),
+        (cg.CGDisplayModeRelease, [vp], None),
         (cg.CGEventSourceCreate, [ctypes.c_int32], vp),
         (cg.CGEventCreateKeyboardEvent, [vp, ctypes.c_uint16, ctypes.c_bool], vp),
         (cg.CGEventSetFlags, [vp, ctypes.c_uint64], None),
@@ -114,6 +131,30 @@ def _number(cf: Any, ref: int | None, kind: int = SINT64) -> float | None:
     return out.value
 
 
+def _display_scale(cg: Any, rect: CGRect, known: dict[int, float]) -> float:
+    """Pixels per point on the display that holds `rect` (2.0 on Retina); 1.0 when it cannot be
+    told. `known` caches the answer per display across one window list."""
+    display, count = ctypes.c_uint32(), ctypes.c_uint32()
+    if (
+        cg.CGGetDisplaysWithRect(rect, 1, ctypes.byref(display), ctypes.byref(count))
+        or not count.value
+    ):
+        return 1.0
+    if display.value in known:
+        return known[display.value]
+    mode = cg.CGDisplayCopyDisplayMode(display.value)
+    scale = 1.0
+    if mode:
+        try:
+            points = cg.CGDisplayModeGetWidth(mode)
+            if points:
+                scale = cg.CGDisplayModeGetPixelWidth(mode) / points
+        finally:
+            cg.CGDisplayModeRelease(mode)
+    known[display.value] = scale
+    return scale
+
+
 def window_infos(
     option: int = ON_SCREEN_ONLY | EXCLUDE_DESKTOP, relative_to: int = 0
 ) -> list[dict[str, Any]]:
@@ -123,6 +164,7 @@ def window_infos(
     Without the Screen Recording permission macOS leaves out other apps' window names.
     """
     cg, cf = frameworks()
+    scales: dict[int, float] = {}
     key = {
         k: constant(cg, f"kCGWindow{k}")
         for k in ("Number", "Name", "OwnerName", "OwnerPID", "Layer", "Alpha", "Bounds")
@@ -143,6 +185,10 @@ def window_infos(
             pid = _number(cf, cf.CFDictionaryGetValue(d, key["OwnerPID"]))
             number = _number(cf, cf.CFDictionaryGetValue(d, key["Number"]))
             alpha = _number(cf, cf.CFDictionaryGetValue(d, key["Alpha"]), DOUBLE)
+            try:
+                scale = _display_scale(cg, rect, scales)
+            except (AttributeError, OSError, ZeroDivisionError):
+                scale = 1.0
             infos.append(
                 {
                     "number": None if number is None else int(number),
@@ -152,6 +198,7 @@ def window_infos(
                     "layer": int(_number(cf, cf.CFDictionaryGetValue(d, key["Layer"])) or 0),
                     "alpha": 1.0 if alpha is None else alpha,
                     "bounds": (rect.origin.x, rect.origin.y, rect.size.width, rect.size.height),
+                    "scale": scale,
                 }
             )
     finally:
@@ -166,7 +213,7 @@ def _visible(info: dict[str, Any]) -> bool:
 
 
 def quartz_windows(infos: list[dict[str, Any]]) -> list[WindowRef]:
-    """Every visible app window, front to back.
+    """Every visible app window, front to back; left/top in points, width/height in pixels.
 
     When macOS hides the title (no Screen Recording permission) the app's name stands in for
     it, so the game is still found and doctor can say what is missing.
@@ -177,15 +224,17 @@ def quartz_windows(infos: list[dict[str, Any]]) -> list[WindowRef]:
         if not _visible(info) or not title:
             continue
         x, y, w, h = info["bounds"]
+        scale = info.get("scale", 1.0)
         found.append(
             WindowRef(
                 title,
                 info.get("pid"),
                 round(x),
                 round(y),
-                round(w),
-                round(h),
+                round(w * scale),
+                round(h * scale),
                 handle=info.get("number"),
+                scale=scale,
             )
         )
     return found
@@ -196,7 +245,9 @@ def refreshed_from_infos(infos: list[dict[str, Any]], window: WindowRef) -> Wind
     for info in infos:
         if info.get("number") == window.handle:
             x, y, w, h = info["bounds"]
-            return window.moved(round(x), round(y), round(w), round(h))
+            scale = info.get("scale", 1.0)
+            moved = window.moved(round(x), round(y), round(w * scale), round(h * scale))
+            return replace(moved, scale=scale)
     return None
 
 
@@ -210,8 +261,23 @@ def frontmost_pid(infos: list[dict[str, Any]]) -> int | None:
 
 
 def snapshot_quartz(number: int) -> Any:
-    """The window's own pixels as BGR at nominal resolution, even when covered; None when
-    macOS will not give them (no Screen Recording permission, or the call is gone)."""
+    """The window's own pixels as BGR at the display's full resolution, even when covered; None
+    when macOS will not give them (no Screen Recording permission, or the call is gone)."""
+    null = CGRect(CGPoint(float("inf"), float("inf")), CGSize(0.0, 0.0))  # CGRectNull
+    return _image_bgr(null, INCLUDING_WINDOW, number, BOUNDS_IGNORE_FRAMING)
+
+
+def screen_quartz(window: WindowRef) -> Any:
+    """The screen where `window` is, as BGR at full resolution (whatever is on top included);
+    None when macOS will not give it (no Screen Recording permission)."""
+    rect = CGRect(
+        CGPoint(float(window.left), float(window.top)),
+        CGSize(window.width / window.scale, window.height / window.scale),
+    )
+    return _image_bgr(rect, ON_SCREEN_ONLY, 0, 0)  # 0 = kCGNullWindowID, default (best) resolution
+
+
+def _image_bgr(rect: CGRect, option: int, number: int, flags: int) -> Any:
     import numpy as np
 
     cg, cf = frameworks()
@@ -234,8 +300,7 @@ def snapshot_quartz(number: int) -> Any:
         (cf.CFDataGetLength, [vp], ctypes.c_long),
     ):
         fn.argtypes, fn.restype = args, res
-    null = CGRect(CGPoint(float("inf"), float("inf")), CGSize(0.0, 0.0))  # CGRectNull
-    image = create(null, INCLUDING_WINDOW, number, 1 | 16)  # BoundsIgnoreFraming | NominalRes
+    image = create(rect, option, number, flags)
     if not image:
         return None
     try:

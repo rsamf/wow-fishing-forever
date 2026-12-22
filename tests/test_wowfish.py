@@ -474,22 +474,25 @@ def test_macos_window_focus_and_keys(monkeypatch):
     own keycode, and a key press without the Accessibility permission says so instead of being
     dropped."""
 
-    def win(number, name, owner, pid, bounds, layer=0, alpha=1.0):
+    def win(number, name, owner, pid, bounds, layer=0, alpha=1.0, **extra):
         return {"number": number, "name": name, "owner": owner, "pid": pid, "layer": layer,
-                "alpha": alpha, "bounds": bounds}  # fmt: skip
+                "alpha": alpha, "bounds": bounds, **extra}  # fmt: skip
 
     infos = [
         win(1, "", "Window Server", 90, (0, 0, 1512, 33), layer=25),  # the menu bar
         win(2, None, "Terminal", 50, (100, 100, 800, 500)),
-        win(3, "World of Warcraft", "World of Warcraft", 77, (0, 33, 1512, 949)),
+        win(3, "World of Warcraft", "World of Warcraft", 77, (0, 33, 1512, 949), scale=2.0),
         win(4, "World of Warcraft - Wowhead", "Safari", 60, (0, 0, 600, 400)),
         win(5, "World of Warcraft", "World of Warcraft", 77, (0, 0, 4000, 3000), alpha=0.0),
     ]
     w = capture.best_title_match(quartz_windows(infos), "world of warcraft")
     assert w is not None
     assert (w.title, w.pid, w.left, w.top, w.width, w.height, w.handle, w.scale) == (
-        "World of Warcraft", 77, 0, 33, 1512, 949, 3, 1.0,
-    )  # fmt: skip
+        "World of Warcraft", 77, 0, 33, 3024, 1898, 3, 2.0,
+    )  # fmt: skip  # points for the place, Retina pixels for the size
+    terminal = next(t for t in quartz_windows(infos) if t.handle == 2)
+    assert (terminal.width, terminal.scale) == (800, 1.0)  # no scale known: taken as is
+    assert refreshed_from_infos(infos, w) == w
     assert refreshed_from_infos(infos[:2], w) is None
     hidden = capture.best_title_match(
         quartz_windows([{**i, "name": None} for i in infos]), "World of Warcraft"
@@ -968,7 +971,7 @@ def test_icon_is_measured_only_once_the_bobber_can_be_there():
     pond.decoy = True
     lines = fish(pond)
     assert not any(line.startswith("Measured") for line in lines)
-    assert any(line.startswith("No gear icon") for line in lines)
+    assert any("already on screen before the cast" in line for line in lines)
 
 
 def test_gear_is_looked_for_only_inside_the_search_zone():
@@ -1012,9 +1015,10 @@ def test_gear_is_looked_for_only_inside_the_search_zone():
 
 
 def test_scan_slower_than_the_icon_timeout_says_to_shrink_the_zone():
-    """When not one scan for the gear finishes inside the icon timeout, the miss says so and
-    says what helps: a smaller icon detection zone. A scan that finishes in time and finds
-    nothing is a plain miss."""
+    """When not one scan for the gear finishes inside the icon timeout, the miss says when the
+    scan ended and what helps: a smaller icon detection zone. A scan that finishes in time and
+    finds nothing is a plain miss; one that finds something but turns it down says which gate
+    it fell short of."""
 
     def fish(scan_s: float) -> list[str]:
         pond = _Pond()
@@ -1028,8 +1032,16 @@ def test_scan_slower_than_the_icon_timeout_says_to_shrink_the_zone():
         return [line for line in lines if line.startswith("No gear icon within")]
 
     slow, quick = fish(6.0), fish(0.5)
-    assert slow and all("shrink" in line for line in slow)
+    assert slow and all("shrink" in line and "s after the cast" in line for line in slow)
     assert quick and not any("shrink" in line for line in quick)
+
+    def flat(frame, **_):  # a warm blob: scores well but the same at every size
+        return Calibration(icon_size_px=40, score=0.84, x=5, y=5, gold=0.3, prominence=0.10)
+
+    _, lines = _fish(BehaviorConfig(), 0.5, calibrate=flat, matcher=None)
+    assert any(
+        "(40 px, score 0.84) was rejected: prominence 0.10 is below 0.25" in line for line in lines
+    )
 
 
 def test_live_picture_comes_at_its_pace_even_during_a_scan():
@@ -1096,22 +1108,30 @@ def test_background_fishing_borrows_focus_and_gives_it_back():
 def test_covered_game_is_read_from_its_own_pixels(monkeypatch):
     """With background fishing on, Windows and macOS read the game window itself instead of
     the screen, so another window on top does not hide the bobber; a window that cannot be read
-    (minimized) is an error, not a black frame. Without it they read the screen as before."""
+    (minimized) is an error, not a black frame. Without it Windows reads the screen with mss as
+    before, while macOS reads it through the same whole-window capturer (full Retina resolution)
+    with its own message when the screen cannot be read."""
     frame = np.arange(4 * 6 * 3, dtype=np.uint8).reshape(4, 6, 3)
     shots: list[np.ndarray | None] = [frame, frame, None]
-    cap = WindowPixelsCapturer(lambda handle: shots.pop(0))
-    cap.open(WindowRef("World of Warcraft", 7, 0, 0, 6, 4, handle=42))
+    window = WindowRef("World of Warcraft", 7, 0, 0, 6, 4, handle=42)
+    cap = WindowPixelsCapturer(lambda w: shots.pop(0) if w is window else None)
+    cap.open(window)
     assert np.array_equal(cap.grab(), frame)
     assert np.array_equal(cap.grab((1, 2, 3, 2)), frame[2:4, 1:4])
     with pytest.raises(RuntimeError, match="minimized"):
         cap.grab()
+    screen = WindowPixelsCapturer(lambda w: None, "no screen at {title}")
+    screen.open(window)
+    with pytest.raises(RuntimeError, match="no screen at 'World of Warcraft'"):
+        screen.grab()
 
-    window = WindowRef("World of Warcraft", 7, 0, 0, 6, 4, handle=42)
     monkeypatch.setattr(capture, "linux_x11", lambda: False)
-    for platform in ("win32", "darwin"):
-        monkeypatch.setattr(sys, "platform", platform)
-        assert isinstance(capture.get_capturer(window, own_pixels=True), WindowPixelsCapturer)
-        assert not isinstance(capture.get_capturer(window), WindowPixelsCapturer)
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert isinstance(capture.get_capturer(window, own_pixels=True), WindowPixelsCapturer)
+    assert not isinstance(capture.get_capturer(window), WindowPixelsCapturer)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert isinstance(capture.get_capturer(window, own_pixels=True), WindowPixelsCapturer)
+    assert isinstance(capture.get_capturer(window), WindowPixelsCapturer)
 
 
 def test_session_limit_quits_the_game_only_when_asked():

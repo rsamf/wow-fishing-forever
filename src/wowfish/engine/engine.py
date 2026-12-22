@@ -93,8 +93,9 @@ class FishingEngine:
         self.preview_s = preview_s
         self._last_preview = -math.inf
         self._candidate: IconMatch | None = None  # while a gear is looked for: the best match yet
-        self._scan_s = 0.0  # this cast's longest scan for the gear's size
+        self._scan_ended_after = 0.0  # this cast's latest scan end, in s after the cast
         self._scan_in_time = False  # ...and whether one finished inside the icon timeout
+        self._measure_note = ""  # why this cast's best measurement was turned down, if it was
         self._icon_timeouts = 0
         self._clock = clock
         self._sleep = sleep
@@ -340,7 +341,8 @@ class FishingEngine:
             self.stats.bites_heard, self._elapsed(),
         )  # fmt: skip
         self._t_cast = now
-        self._candidate, self._scan_s, self._scan_in_time = None, 0.0, False
+        self._candidate, self._scan_ended_after, self._scan_in_time = None, 0.0, False
+        self._measure_note = ""
         if self.search is not None:
             self.search.reset()
         limit = self.cfg.run.icon_timeout_s
@@ -364,7 +366,6 @@ class FishingEngine:
             self._note_candidate(m)
         landed = now - self._t_cast >= MEASURE_AFTER_S
         if landed and (self._sweeping or self.search is None):
-            began = self._clock()
 
             def progress(done: float, best: IconMatch | None) -> None:
                 # the scan holds this thread for seconds: keep the live picture coming from here
@@ -375,7 +376,7 @@ class FishingEngine:
                 frame, match_width=self.cfg.vision.match_width, zone=zone, progress=progress
             )
             ended = self._clock()
-            self._scan_s = max(self._scan_s, ended - began)
+            self._scan_ended_after = max(self._scan_ended_after, ended - self._t_cast)
             self._scan_in_time |= ended - self._t_cast <= self.cfg.run.icon_timeout_s
             m = IconMatch(cal.score, cal.x, cal.y, cal.icon_size_px, cal.gold)
             if cal.valid and not self._was_there_before_cast(cal):
@@ -384,14 +385,23 @@ class FishingEngine:
                 self._found(frame, m)
                 return
             self._note_candidate(m)
-        if now - self._t_cast > self.cfg.run.icon_timeout_s:
-            # Not one scan finished in time: the zone is too large for this computer.
-            detail = ""
-            if self._scan_s > 0 and not self._scan_in_time:
-                detail = (
-                    f"a scan took {self._scan_s:.1f} s, longer than the "
-                    f"{self.cfg.run.icon_timeout_s:g} s allowed; shrink the icon detection zone"
+            if cal.score > 0:  # say why the best thing seen was not taken for the gear
+                what = f"the best measurement ({cal.icon_size_px} px, score {cal.score:.2f})"
+                self._measure_note = (
+                    f"{what} was rejected: {cal.shortfall()}"
+                    if not cal.valid
+                    else f"{what} was already on screen before the cast"
                 )
+        if now - self._t_cast > self.cfg.run.icon_timeout_s:
+            notes = [self._measure_note]
+            if self._scan_ended_after > 0 and not self._scan_in_time:
+                # Not one scan finished in time: the zone is too large for this computer.
+                notes.append(
+                    f"the scan for the gear's size ended {self._scan_ended_after:.1f} s after "
+                    f"the cast, past the {self.cfg.run.icon_timeout_s:g} s allowed; shrink the "
+                    "icon detection zone"
+                )
+            detail = "; ".join(n for n in notes if n)
             self._emit(ev.Timeout(self._t(), "icon", self.cfg.run.icon_timeout_s, detail))
             self._icon_timeouts += 1
             if self._icon_timeouts >= RESWEEP_AFTER_TIMEOUTS:

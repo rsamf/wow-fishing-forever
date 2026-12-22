@@ -170,7 +170,8 @@ def refresh_window(window: WindowRef) -> WindowRef | None:
 def get_capturer(window: WindowRef | None = None, *, own_pixels: bool = False) -> Capturer:
     """The capturer for `window`. `own_pixels` asks for one that still sees the window while
     another covers it: X11 always does; Windows and macOS switch from reading the screen to
-    reading the window; a native Wayland window on Hyprland can only be read off the screen."""
+    reading the window; a native Wayland window on Hyprland can only be read off the screen.
+    Windows reads the screen with mss; macOS through CoreGraphics, at full Retina resolution."""
     if window is not None and window.compositor:
         from wowfish.capture._wayland import GrimCapturer
 
@@ -185,11 +186,19 @@ def get_capturer(window: WindowRef | None = None, *, own_pixels: bool = False) -
         if sys.platform == "win32":
             from wowfish.capture._win32 import snapshot_win32
 
-            return WindowPixelsCapturer(snapshot_win32)
+            return WindowPixelsCapturer(lambda w: snapshot_win32(w.handle))
         if macos():
             from wowfish.capture._quartz import snapshot_quartz
 
-            return WindowPixelsCapturer(snapshot_quartz)
+            return WindowPixelsCapturer(lambda w: snapshot_quartz(w.handle))
+    if macos():  # the screen at full resolution; mss would hand back half of it on Retina
+        from wowfish.capture._own import WindowPixelsCapturer
+        from wowfish.capture._quartz import host_app, screen_quartz
+
+        missing = (
+            f"cannot read the screen at {{title}}; is Screen Recording allowed for {host_app()}?"
+        )
+        return WindowPixelsCapturer(screen_quartz, missing)
     try:
         import mss  # noqa: F401
     except Exception:
