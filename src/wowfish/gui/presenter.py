@@ -131,6 +131,7 @@ class Presenter:
         # Where the bot looks for the gear. Dragged on the live picture; kept until the app
         # closes, never saved.
         self.zone: Region = FULL
+        self.skip_keypresses = False  # the Fish tab's checkbox; kept until the app closes
 
     # -- config -----------------------------------------------------------------------------
 
@@ -265,6 +266,7 @@ class Presenter:
         except Exception as e:
             self._failures.put(f"Cannot start: {e}")
             return
+        engine.set_skip_keypresses(self.skip_keypresses)
         self._thread = EngineThread(engine)
         self._thread.start()
         self.paused = False
@@ -292,6 +294,12 @@ class Presenter:
         self.zone = zone
         if self._thread is not None:
             self._thread.engine.set_zone(zone)
+
+    def set_skip_keypresses(self, skip: bool) -> None:
+        """Skip the timed keys (lures, food) for now; a running bot obeys from its next cast."""
+        self.skip_keypresses = skip
+        if self._thread is not None:
+            self._thread.engine.set_skip_keypresses(skip)
 
     def shutdown(self) -> None:
         if self._thread is not None:

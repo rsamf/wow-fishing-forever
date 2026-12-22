@@ -58,6 +58,13 @@ class FishPage:
             top, text="Stop", command=self.p.stop, bootstyle="danger", width=10, state="disabled"
         )
         self.stop.pack(side="left", padx=6)
+        self.skip = tb.BooleanVar(value=presenter.skip_keypresses)
+        tb.Checkbutton(
+            top,
+            text="Skip lures and food",
+            variable=self.skip,
+            command=lambda: self.p.set_skip_keypresses(bool(self.skip.get())),
+        ).pack(side="left", padx=6)
         self.blockers = tb.Label(top, text="", bootstyle="warning")
         self.blockers.pack(side="left", padx=6)
         self.picture = LivePicture(left, self.p.set_zone, self.p.zone)

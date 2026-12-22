@@ -794,10 +794,11 @@ def _fish(
     pond: _Pond | None = None,
     run: RunConfig | None = None,
     each_step: Callable[[FishingEngine], None] | None = None,
+    setup: Callable[[FishingEngine], None] | None = None,
     **engine_args,
 ) -> tuple[_Pond, list[str]]:
-    """Fish for `minutes`, or until the session limit in `game` stops the engine. `each_step`
-    runs before every pass of the loop, as the GUI's buttons would."""
+    """Fish for `minutes`, or until the session limit in `game` stops the engine. `setup` runs
+    on the engine before the first pass and `each_step` before every pass, as the GUI would."""
     pond = pond or _Pond()
     cfg = Config(game=game or GameConfig(), vision=VisionConfig(), audio=AudioConfig(),
                  run=run or RunConfig(), behavior=behavior)  # fmt: skip
@@ -808,6 +809,8 @@ def _fish(
         **{"matcher": pond, **engine_args},
     )  # fmt: skip
     pond.engine = engine
+    if setup is not None:
+        setup(engine)
     while pond.t < minutes * 60 and engine.state is not State.STOPPED:
         if each_step is not None:
             each_step(engine)
@@ -1145,7 +1148,8 @@ def test_timed_keys_are_pressed_between_casts_each_on_its_own_clock():
     """With timed keypresses set, every one is pressed before the very first cast, in list order,
     each waited out before the next key; then each is pressed again once its own interval has
     passed, never sooner and never more than one cast cycle later, and only between casts: no
-    renewal lands while a bobber is out. Without any, nothing but cast and Interact is pressed."""
+    renewal lands while a bobber is out. Without any, nothing but cast and Interact is pressed.
+    With the Fish tab's skip ticked none is pressed; unticked, what has run out is renewed."""
     game = GameConfig(keypress=(Keypress("3", 1.0, 6.0), Keypress("4", 2.0, 2.0)))
     pond, lines = _fish(BehaviorConfig(), 5, game)
     (t3, k3, _), (t4, k4, _), (t1, k1, _) = pond.pressed[:3]
@@ -1160,3 +1164,17 @@ def test_timed_keys_are_pressed_between_casts_each_on_its_own_clock():
     assert "Pressed 3 to renew a buff or lure" in lines
     pond, _ = _fish(BehaviorConfig(), 5)
     assert {k for _, k, _ in pond.pressed} == {"1", "f"}
+
+    pond = _Pond()
+
+    def untick_at_two_minutes(engine: FishingEngine) -> None:
+        if engine.skip_keypresses and pond.t >= 120:
+            engine.set_skip_keypresses(False)
+
+    pond, _ = _fish(
+        BehaviorConfig(), 3, game, pond,
+        setup=lambda e: e.set_skip_keypresses(True), each_step=untick_at_two_minutes,
+    )  # fmt: skip
+    renewals = [(t, k) for t, k, _ in pond.pressed if k in ("3", "4")]
+    assert renewals and all(120 <= t < 135 for t, _ in renewals), renewals
+    assert [k for _, k in renewals] == ["3", "4"]  # both were overdue: in order, at once

@@ -86,6 +86,7 @@ class FishingEngine:
         self.search = IconSearch(self.matcher, self.threshold) if self.matcher else None
         self._sweeping = True
         self.zone = zone  # where a new gear is looked for; the GUI narrows it while running
+        self.skip_keypresses = False  # the Fish tab's checkbox: no lures or food for now
         # The live picture: the newest one only, replaced every `preview_s` (0 = never). Whoever
         # shows it reads this; pictures are not events and never queue up.
         self.preview: ev.Preview | None = None
@@ -146,6 +147,11 @@ class FishingEngine:
     def set_zone(self, zone: Region) -> None:
         """Look for the gear only inside `zone` from now on; safe to call from another thread."""
         self.zone = zone
+
+    def set_skip_keypresses(self, skip: bool) -> None:
+        """Leave the timed keys alone while `skip`; once off again, whatever has run out is
+        renewed before the next cast. Safe to call from another thread."""
+        self.skip_keypresses = skip
 
     def run(self) -> None:
         self.capturer.open(self.window)
@@ -488,7 +494,9 @@ class FishingEngine:
 
     def _due_keypress(self, now: float) -> tuple[int, Keypress] | None:
         """The first game.keypress entry, in list order, never pressed yet or whose buff has run
-        out; None when nothing is due."""
+        out; None when nothing is due, or while the user has them skipped."""
+        if self.skip_keypresses:
+            return None
         for i, kp in enumerate(self.cfg.game.keypress):
             last = self._renewed_at[i]
             if last is None or now - last >= kp.every_minutes * 60.0:
