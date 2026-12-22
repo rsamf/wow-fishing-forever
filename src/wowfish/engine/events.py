@@ -99,6 +99,7 @@ class Scores(Event):
 @dataclass(frozen=True)
 class Paused(Event):
     reason: str
+    by_user: bool = False  # the Pause button, as against the game losing focus
 
 
 @dataclass(frozen=True)

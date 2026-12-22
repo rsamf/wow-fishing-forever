@@ -44,6 +44,7 @@ QUIT_WAIT_S = 30.0  # away from an inn, /quit counts down 20 s before the game c
 MEASURE_AFTER_S = 1.5  # the bobber needs this long to land; no icon is measured sooner
 FOCUS_WAIT_S = 1.0  # how long a focus request gets before it counts as turned down
 QUIT_TRIES = 3  # quit key presses before giving up on closing the game
+USER_PAUSE = "paused by you; nothing is pressed until Resume"
 BUSY = (State.CASTING, State.WAIT_BITE, State.INTERACT)  # a cast in hand
 
 
@@ -107,6 +108,8 @@ class FishingEngine:
         self.stats = ev.Stats(0.0)
         self.started: float | None = None
         self._stop = False
+        self._user_paused = False  # the Pause button: hands off the keyboard until resume()
+        self._told_paused = False  # ...and whether the loop has taken it up (and said so)
         self._asked_focus = False
         self._before_cast: np.ndarray | None = None  # the game just before the cast key
         self._resume_state = State.IDLE
@@ -131,6 +134,14 @@ class FishingEngine:
 
     def stop(self) -> None:
         self._stop = True
+
+    def pause(self) -> None:
+        """Press nothing and take no focus from now until resume(); the cast in hand is dropped.
+        The live picture and the audio keep going. Safe to call from another thread."""
+        self._user_paused = True
+
+    def resume(self) -> None:
+        self._user_paused = False
 
     def set_zone(self, zone: Region) -> None:
         """Look for the gear only inside `zone` from now on; safe to call from another thread."""
@@ -159,6 +170,13 @@ class FishingEngine:
         if self._stop:
             self._finish("user")
             return
+        if self._user_paused:
+            self._hands_off(now)
+            return
+        if self._told_paused:  # Resume was pressed: carry on, in the background without waiting
+            self._told_paused = False  # for a click into the game (the next press borrows focus)
+            self.state = self._resume_state
+            self._emit(ev.Resumed(self._t(), self.state))
         if self._time_up() and not (self.cfg.game.quit_key and self.state in BUSY):
             # with a quit key, the cast in hand finishes first (no new one starts): the quit
             # comes between casts, not mid-cast or while looting
@@ -215,6 +233,23 @@ class FishingEngine:
             self._after_interact(now)
         self._maybe_stats(now)
         self._sleep(TICK_S)
+
+    # -- the Pause button ---------------------------------------------------------------------
+
+    def _hands_off(self, now: float) -> None:
+        """One pass while paused by the user: keep the picture and the audio going, press
+        nothing, hold no borrowed focus. The cast in hand is dropped, so Resume casts fresh; the
+        buff clocks keep running, so Resume renews only what has run out. The time limit waits."""
+        self._maybe_preview(now)
+        self._return_focus()
+        self._icon_xy = self._candidate = None
+        self._resume_state = State.IDLE
+        if not self._told_paused:
+            self._told_paused = True
+            self.state = State.PAUSED
+            self._emit(ev.Paused(self._t(), USER_PAUSE, by_user=True))
+        self._drain_audio(now)
+        self._sleep(SLEEP_SLICE_S)
 
     # -- focus --------------------------------------------------------------------------------
 
@@ -281,7 +316,7 @@ class FishingEngine:
         if self.behavior.jump():
             self._press(self.cfg.behavior.jump_key, "jump")
             self._wait(self._rng.uniform(*JUMP_LANDING_S))
-            if self._stop or self.input.is_game_focused(self.window) is False:
+            if self._stop or self._user_paused or self.input.is_game_focused(self.window) is False:
                 return  # the next step stops or pauses before anything else is pressed
             now = self._clock()
         key = self.cfg.game.cast_key
@@ -409,7 +444,7 @@ class FishingEngine:
                 self._miss("Let this bite go on purpose")
                 return
             self._wait(self.behavior.reaction_s())
-            if self._stop:
+            if self._stop or self._user_paused:
                 return
             if not self._ready_to_press():
                 self._pause(State.WAIT_BITE)
@@ -579,9 +614,9 @@ class FishingEngine:
         self._wait(rest + pause)
 
     def _wait(self, seconds: float) -> None:
-        """Sleep in short slices so Stop still ends the run promptly."""
+        """Sleep in short slices so Stop, and Pause, still take hold promptly."""
         remaining = seconds
-        while remaining > 0 and not self._stop:
+        while remaining > 0 and not (self._stop or self._user_paused):
             step = min(SLEEP_SLICE_S, remaining)
             self._sleep(step)
             remaining -= step

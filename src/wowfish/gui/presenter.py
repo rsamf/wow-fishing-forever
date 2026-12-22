@@ -65,6 +65,8 @@ def describe(event: ev.Event) -> str:
             return f"Best match so far {max(score, 0.0):.2f}{which}; threshold {threshold:.2f}"
         case ev.Timeout(after_s=s):
             return f"Bobber still there {s:g} s after Interact; recasting"
+        case ev.Paused(by_user=True):
+            return "Paused; press Resume to carry on"
         case ev.Paused(reason=reason):
             return f"Paused: {reason}"
         case ev.Resumed():
@@ -98,6 +100,7 @@ class View:
     stats: str
     preview: ev.Preview | None  # the newest live picture; None before the first
     running: bool
+    paused: bool = False  # by the Pause button (not by the game losing focus)
     new_lines: list[str] = field(default_factory=list)
     trace: ScoreTrace = field(default_factory=ScoreTrace)
 
@@ -117,6 +120,7 @@ class Presenter:
         self.cfg: Config = self._load(log=True)
         self._failures: queue.Queue[str] = queue.Queue()  # what Start could not do
         self._thread: EngineThread | None = None
+        self.paused = False  # the Pause button is down
         self.state = State.IDLE.name
         self.did = "Not started"
         self.next = "Press Start when the game is at the water"
@@ -263,6 +267,7 @@ class Presenter:
             return
         self._thread = EngineThread(engine)
         self._thread.start()
+        self.paused = False
         self.state = State.IDLE.name
         self.did = "Started"
         self.next = "Casting"
@@ -270,6 +275,17 @@ class Presenter:
     def stop(self) -> None:
         if self._thread is not None:
             self._thread.stop()
+
+    def pause(self) -> None:
+        """Hands off the keyboard until resume(); the bot keeps watching and listening."""
+        if self.running:
+            self._thread.engine.pause()
+            self.paused = True
+
+    def resume(self) -> None:
+        if self.running:
+            self._thread.engine.resume()
+        self.paused = False
 
     def set_zone(self, zone: Region) -> None:
         """Look for the gear only inside `zone`; a running bot uses it from its next look."""
@@ -303,6 +319,7 @@ class Presenter:
                 self.preview = newest
             if not self._thread.is_alive() and q.empty():
                 self._thread = None
+                self.paused = False
         if self.preview is not None and self.preview.scan is not None and not self.running:
             self.preview = replace(self.preview, scan=None)  # stopped mid-scan: no bar left up
         while True:
@@ -312,7 +329,7 @@ class Presenter:
                 break
         return View(
             self.state, self.did, self.next, self.stats, self.preview, self.running,
-            lines, self.trace,
+            self.paused and self.running, lines, self.trace,
         )  # fmt: skip
 
     def _add_scores(self, event: ev.Scores) -> None:

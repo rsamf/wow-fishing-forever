@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -696,6 +697,7 @@ class _Pond:
         self.pressed_into: list[str] = []  # the window in front at each key press
         self.pressed: list[tuple[float, str, float]] = []  # time, key, hold
         self.pressed_with_bobber: list[str] = []  # keys pressed while a bobber was out
+        self.reads: list[float] = []  # when the engine read audio
         self.bites: list[float] = []
         self.cleared: list[float] = []  # when the engine dropped the buffered audio
         self.engine: FishingEngine | None = None  # set by _fish
@@ -766,6 +768,7 @@ class _Pond:
         self.focus_log.append(token)
 
     def read(self, n: int) -> np.ndarray:
+        self.reads.append(self.t)
         self.t += 0.01
         self._look()
         return np.zeros(n, np.float32)
@@ -790,9 +793,11 @@ def _fish(
     game: GameConfig | None = None,
     pond: _Pond | None = None,
     run: RunConfig | None = None,
+    each_step: Callable[[FishingEngine], None] | None = None,
     **engine_args,
 ) -> tuple[_Pond, list[str]]:
-    """Fish for `minutes`, or until the session limit in `game` stops the engine."""
+    """Fish for `minutes`, or until the session limit in `game` stops the engine. `each_step`
+    runs before every pass of the loop, as the GUI's buttons would."""
     pond = pond or _Pond()
     cfg = Config(game=game or GameConfig(), vision=VisionConfig(), audio=AudioConfig(),
                  run=run or RunConfig(), behavior=behavior)  # fmt: skip
@@ -804,8 +809,72 @@ def _fish(
     )  # fmt: skip
     pond.engine = engine
     while pond.t < minutes * 60 and engine.state is not State.STOPPED:
+        if each_step is not None:
+            each_step(engine)
         engine.step()
     return pond, [describe(e) for e in engine.events.queue]
+
+
+def _pause_between(pond: _Pond, start: float, end: float, when: State):
+    """A GUI user who presses Pause the first time the bot is in `when` after `start` seconds,
+    and Resume once `end` seconds have passed. Returns the control and the (pause, resume) times."""
+    times: list[float] = []
+
+    def control(engine: FishingEngine) -> None:
+        if not times and engine.state is when and pond.t >= start:
+            engine.pause()
+            times.append(pond.t)
+        elif len(times) == 1 and pond.t >= end:
+            engine.resume()
+            times.append(pond.t)
+
+    return control, times
+
+
+def test_pause_keeps_hands_off_until_resume():
+    """Pause mid-cast: from then on no key is pressed and no focus taken, even as bites come in,
+    while the live picture and the audio carry on. Resume drops the stale cast and casts fresh,
+    renewing only a timed key whose buff has run out (here none). A time limit reached while
+    paused presses the quit key only after Resume. In the background, a pause mid-trip gives
+    focus back to the window the user was in."""
+    game = GameConfig(keypress=(Keypress("3", 10.0, 6.0),))
+    pond = _Pond(bite_after_s=5)
+    control, times = _pause_between(pond, 30, 120, State.WAIT_BITE)
+    pond, lines = _fish(BehaviorConfig(), 4, game, pond, preview_s=0.2, each_step=control)
+    paused_at, resumed_at = times
+    during = [k for t, k, _ in pond.pressed if paused_at < t < resumed_at]
+    assert during == [] and pond.bites and len(pond.pressed) > 6
+    assert any(paused_at < p.t <= resumed_at for p in pond.previews)
+    assert sum(paused_at < t <= resumed_at for t in pond.reads) > 100
+    after = [k for t, k, _ in pond.pressed if t > resumed_at]
+    assert after[0] == "1" and "f" in after and "3" not in after  # a fresh cast, no lure again
+    assert [k for t, k, _ in pond.pressed if k == "3"] == ["3"]
+    assert "Paused; press Resume to carry on" in lines and "Resumed" in lines
+
+    game = GameConfig(session_minutes=1, quit_key="0")
+    pond = _Pond(bite_after_s=30)
+    control, times = _pause_between(pond, 20, 90, State.WAIT_BITE)
+    pond, lines = _fish(BehaviorConfig(), 5, game, pond, each_step=control)
+    paused_at, resumed_at = times
+    assert not any(paused_at < t < resumed_at for t, _, _ in pond.pressed)
+    _, key, _ = next(p for p in pond.pressed if p[0] >= resumed_at)
+    assert key == "0" and lines[-1] == "Stopped (session limit)"
+
+    pond = _Pond(bite_after_s=5)
+    pond.front = "editor"
+    control, times = _pause_between(pond, 10, 60, State.INTERACT)
+    in_front: set[str] = set()  # which window had focus on every pass once the bot had paused
+
+    def watch(engine: FishingEngine) -> None:
+        control(engine)
+        if len(times) == 1 and engine.state is State.PAUSED:
+            in_front.add(pond.front)
+
+    pond, _ = _fish(BehaviorConfig(), 2, None, pond, RunConfig(background=True), each_step=watch)
+    paused_at, resumed_at = times
+    assert set(pond.pressed_into) == {"game"} and in_front == {"editor"}
+    assert not any(paused_at < t < resumed_at for t, _, _ in pond.pressed)
+    assert any(t > resumed_at for t, k, _ in pond.pressed if k == "f")  # fishing went on
 
 
 def test_fishing_loop_varies_its_rhythm_only_when_asked():

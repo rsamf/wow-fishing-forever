@@ -48,10 +48,12 @@ class FishPage:
         left.rowconfigure(3, weight=SCORES_SHARE)
         top = tb.Frame(left)
         top.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        # One button that reads Start, then Pause while fishing, then Resume while paused.
         self.start = tb.Button(
             top, text="Start", command=self._start, bootstyle="success", width=10
         )
         self.start.pack(side="left")
+        self._toggle = "Start"
         self.stop = tb.Button(
             top, text="Stop", command=self.p.stop, bootstyle="danger", width=10, state="disabled"
         )
@@ -109,12 +111,23 @@ class FishPage:
             return
         self.p.start(window)
 
+    def _show_toggle(self, view: View) -> None:
+        if not view.running:
+            text, style, command = "Start", "success", self._start
+        elif view.paused:
+            text, style, command = "Resume", "success", self.p.resume
+        else:
+            text, style, command = "Pause", "warning", self.p.pause
+        if text != self._toggle:
+            self._toggle = text
+            self.start.configure(text=text, bootstyle=style, command=command)
+
     def render(self, view: View) -> None:
         self.state.configure(text=view.state)
         self.did.configure(text=f"Did: {view.did}")
         self.next.configure(text=f"Next: {view.next}")
         self.stats.configure(text=view.stats)
-        self.start.configure(state="disabled" if view.running else "normal")
+        self._show_toggle(view)
         self.stop.configure(state="normal" if view.running else "disabled")
         self.picture.show(view.preview, view.running)
         self.graph.show(view.trace, self.p.cfg.run.cast_timeout_s)
