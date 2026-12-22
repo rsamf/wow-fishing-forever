@@ -90,7 +90,7 @@ permissions, so a Mac needs a few one-time steps:
    `wowfish-gui` opens it in Terminal too), or iTerm and the like. In *System Settings > Privacy
    & Security*, switch that app on under:
    - *Screen & System Audio Recording*, to see the game window. Quit and reopen the app after.
-   - *Accessibility*, to press keys in the game.
+   - *Accessibility*, to press keys in the game and to bring it to the front.
    - *Microphone*, to listen to BlackHole. macOS asks the first time the bot listens.
 
    Start shows macOS's prompts for the first two, and `wowfish doctor` says which are missing.

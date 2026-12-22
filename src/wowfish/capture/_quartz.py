@@ -366,9 +366,47 @@ def icon_quartz(pid: int, size: int) -> Any:
 
 
 def activate_app(pid: int) -> bool:
-    """Bring the app with this pid to the front (all of it: macOS focuses apps, not windows)."""
+    """Bring the app with this pid to the front (all of it: macOS focuses apps, not windows).
+
+    Since macOS 14 AppKit grants an activation request only to the app that is active itself,
+    so a bot behind some third window would be turned down. Accessibility's frontmost attribute
+    has no such rule, and the bot holds that permission for its key presses anyway; AppKit is
+    the fallback for when Accessibility is off (nothing could be pressed then either).
+    """
     if sys.platform != "darwin":
         return False
+    return _ax_frontmost(pid) or _appkit_activate(pid)
+
+
+def _ax_frontmost(pid: int) -> bool:
+    """Set kAXFrontmostAttribute on the app: true when Accessibility did it."""
+    try:
+        ax = ctypes.CDLL(APPLICATION_SERVICES)
+        _, cf = frameworks()
+        vp = ctypes.c_void_p
+        ax.AXUIElementCreateApplication.argtypes, ax.AXUIElementCreateApplication.restype = (
+            [ctypes.c_int32],
+            vp,
+        )
+        ax.AXUIElementSetAttributeValue.argtypes = [vp, vp, vp]
+        ax.AXUIElementSetAttributeValue.restype = ctypes.c_int32
+        cf.CFStringCreateWithCString.argtypes = [vp, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = vp
+        app = ax.AXUIElementCreateApplication(pid)
+        name = cf.CFStringCreateWithCString(None, b"AXFrontmost", UTF8)
+        if not app or not name:
+            return False
+        try:
+            true = vp.in_dll(cf, "kCFBooleanTrue")
+            return ax.AXUIElementSetAttributeValue(app, name, true) == 0  # kAXErrorSuccess
+        finally:
+            cf.CFRelease(name)
+            cf.CFRelease(app)
+    except (OSError, AttributeError, ValueError):
+        return False
+
+
+def _appkit_activate(pid: int) -> bool:
     with _running_app(pid) as (send, app):
         if not app:
             return False

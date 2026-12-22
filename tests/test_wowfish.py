@@ -471,8 +471,9 @@ def test_macos_window_focus_and_keys(monkeypatch):
     when macOS withholds titles (Screen Recording off) the app's name stands in. The front-most
     visible app window owns the keyboard, whatever floats above it. On macOS the window lookup,
     the platform check, and the input device all go through Quartz, every supported key has its
-    own keycode, and a key press without the Accessibility permission says so instead of being
-    dropped."""
+    own keycode, a key press without the Accessibility permission says so instead of being
+    dropped, and focus is taken through Accessibility first, since AppKit refuses a bot that is
+    behind another window."""
 
     def win(number, name, owner, pid, bounds, layer=0, alpha=1.0, **extra):
         return {"number": number, "name": name, "owner": owner, "pid": pid, "layer": layer,
@@ -529,6 +530,18 @@ def test_macos_window_focus_and_keys(monkeypatch):
     monkeypatch.setattr(input_quartz, "accessibility_available", lambda: (True, ""))
     keyboard.press_key("F", 0)
     assert posted == [(0x03, True), (0x03, False)]
+
+    # Taking focus goes through Accessibility, which works from behind any window; AppKit's
+    # activation, which macOS grants only to the active app, is the fallback.
+    asked: list[str] = []
+    monkeypatch.setattr(_quartz, "_ax_frontmost", lambda pid: asked.append(f"ax {pid}") or ax_ok)
+    monkeypatch.setattr(
+        _quartz, "_appkit_activate", lambda pid: asked.append(f"appkit {pid}") or False
+    )
+    ax_ok = True
+    assert _quartz.activate_app(77) is True and asked == ["ax 77"]
+    ax_ok = False
+    assert _quartz.activate_app(77) is False and asked[1:] == ["ax 77", "appkit 77"]
 
 
 def test_macos_listens_to_blackhole(monkeypatch, tmp_path):
